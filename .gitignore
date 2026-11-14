@@ -11,3 +11,7 @@ output/
 Truth Hurts Claude picks/
 .DS_Store
 .DS_Store
+# graphics mode: local Node install and renders (client material never goes in the repo)
+graphics/node_modules/
+graphics/renders/
+graphics/package-lock.json.bak

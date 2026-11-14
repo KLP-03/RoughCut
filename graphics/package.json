@@ -1,0 +1,12 @@
+{
+  "name": "roughcut-graphics",
+  "private": true,
+  "description": "HyperFrames renderer for roughcut graphics mode. Installed locally; nothing here is global.",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "hyperframes": "0.9.43"
+  },
+  "scripts": {
+    "hf": "hyperframes"
+  }
+}
