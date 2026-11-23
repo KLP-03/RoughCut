@@ -33,7 +33,10 @@ def load_audio(path: str):
     return audio
 
 
-def transcribe(path: str, model_size: str = "small", language: str | None = None, device: str = "auto") -> list[dict]:
+def transcribe(path: str, model_size: str = "small", language: str | None = None, device: str = "auto",
+               words: bool = False, initial_prompt: str | None = None) -> list[dict]:
+    """Segments as {id, start, end, text}; with words=True each segment also carries
+    "words": [{"w", "start", "end"}] for timing graphics to the exact moment something is said."""
     try:
         from faster_whisper import WhisperModel
     except ImportError as e:
@@ -41,12 +44,19 @@ def transcribe(path: str, model_size: str = "small", language: str | None = None
     audio = load_audio(path)
     print(f"  loaded {audio.size / SAMPLE_RATE / 60:.1f} minutes of audio")
     model = WhisperModel(model_size, device=device, compute_type="auto")
-    segments, _info = model.transcribe(audio, language=language, vad_filter=True)
+    kw = {"word_timestamps": True} if words else {}
+    if initial_prompt:
+        kw["initial_prompt"] = initial_prompt  # spellings of names and terms the speaker uses
+    segments, _info = model.transcribe(audio, language=language, vad_filter=True, **kw)
     out = []
     for seg in segments:
         text = seg.text.strip()
         if text:
-            out.append({"id": len(out), "start": round(seg.start, 3), "end": round(seg.end, 3), "text": text})
+            item = {"id": len(out), "start": round(seg.start, 3), "end": round(seg.end, 3), "text": text}
+            if words:
+                item["words"] = [{"w": w.word.strip(), "start": round(w.start, 3), "end": round(w.end, 3)}
+                                 for w in (seg.words or []) if w.word.strip()]
+            out.append(item)
         print(f"\r  transcribed {seg.end:7.1f}s", end="", flush=True)
     print()
     return out
@@ -55,7 +65,13 @@ def transcribe(path: str, model_size: str = "small", language: str | None = None
 def load_transcript(path: str) -> list[dict]:
     data = json.loads(Path(path).read_text())
     segs = data["segments"] if isinstance(data, dict) else data
-    return [{"id": i, "start": float(s["start"]), "end": float(s["end"]), "text": s["text"].strip()} for i, s in enumerate(segs)]
+    out = []
+    for i, s in enumerate(segs):
+        seg = {"id": i, "start": float(s["start"]), "end": float(s["end"]), "text": s["text"].strip()}
+        if s.get("words"):
+            seg["words"] = s["words"]  # kept when the transcript was made with word timings
+        out.append(seg)
+    return out
 
 
 def srt_time(sec: float) -> str:
