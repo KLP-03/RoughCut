@@ -1,0 +1,39 @@
+<!--CSS-->
+      #bg { position: absolute; inset: -80px; opacity: 0;
+            background: radial-gradient(ellipse 70% 60% at 50% 10%, {{bg0}} 0%, transparent 75%),
+                        linear-gradient(180deg, {{bg0}} 0%, #2a1f8f 55%, {{bg3}} 100%); }
+      #img { position: absolute; inset: 0; background: url("assets/section_bg.png") center / cover no-repeat; opacity: 0; transform-origin: 50% 50%; }
+      #vig { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,0) 45%, rgba(0,0,0,0.25) 100%); opacity: 0; }
+      #box { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 1600px; text-align: center; }
+      #k { font-family: var(--body); font-weight: 300; font-size: 34px; letter-spacing: 0.75em; margin-right: -0.75em; color: var(--text); opacity: 0.85; }
+      #rule { height: 2px; width: 400px; margin: 30px auto 36px; background: rgba(255,255,255,0.75); }
+      #main { font-family: var(--heading); font-weight: 700; font-size: {{section_title_size}}px; text-transform: uppercase;
+              letter-spacing: 0.22em; margin-right: -0.22em; line-height: 1.25; color: var(--text); }
+      #prog { display: flex; justify-content: center; gap: 14px; margin-top: 54px; }
+      .seg { width: 64px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.28); transform-origin: 0 50%; }
+      .seg.done { background: rgba(255,255,255,0.75); }
+      .seg.now { background: linear-gradient(90deg, {{rule_css}}); }
+      #foot { position: absolute; left: 0; right: 0; bottom: 76px; text-align: center; font-family: var(--heading);
+              font-size: 22px; letter-spacing: 0.9em; color: rgba(255,255,255,0.4); }
+<!--BODY-->
+        <div id="bg"></div>
+        <div id="img"></div>
+        <div id="vig"></div>
+        <div id="box">
+          <div id="k">{{kicker}}</div>
+          <div id="rule"></div>
+          <div id="main">{{text}}</div>
+          <div id="prog">{{SEGMENTS}}</div>
+        </div>
+        <div id="foot">{{subtext}}</div>
+<!--SCRIPT-->
+      tl.fromTo(["#bg", "#vig"], { opacity: 0 }, { opacity: 1, duration: 0.5 }, 0)
+        .fromTo("#img", { opacity: 0 }, { opacity: 1, duration: 0.5 }, 0)
+        .fromTo("#img", { scale: 1.0 }, { scale: 1.06, duration: D.duration, ease: "none", immediateRender: false }, 0)
+        .fromTo("#k", { opacity: 0, y: A.rise }, { opacity: 0.85, y: 0, duration: A.in, ease: A.ease_in }, 0.35)
+        .fromTo("#rule", { scaleX: 0 }, { scaleX: 1, duration: A.in, ease: A.ease_in }, 0.45)
+        .fromTo("#main", { opacity: 0, y: A.rise, scale: 1.04 }, { opacity: 1, y: 0, scale: 1, duration: A.in + 0.4, ease: A.ease_in }, 0.5)
+        .fromTo(".seg", { opacity: 0, scaleX: 0.3 }, { opacity: 1, scaleX: 1, duration: 0.4, ease: A.ease_in, stagger: 0.06 }, 0.9)
+        .fromTo(".seg.now", { opacity: 0.4 }, { opacity: 1, duration: 0.5, repeat: 3, yoyo: true, ease: "sine.inOut", immediateRender: false }, 1.4)
+        .fromTo("#foot", { opacity: 0 }, { opacity: 1, duration: A.in }, 0.8)
+        .to(["#box", "#foot", "#img", "#bg", "#vig"], { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);

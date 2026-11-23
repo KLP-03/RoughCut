@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width={{W}}, height={{H}}" />
+    <script src="assets/js/gsap.min.js"></script>
+    <style>
+{{FONT_FACES}}
+      :root {
+        --text: {{text_color}}; --accent: {{accent}}; --accent2: {{accent_2}}; --scrim: {{scrim}}; --accent-light: {{accent_light}}; --label: {{label}};
+        --rule: linear-gradient(90deg, {{rule_css}}); --rule-v: linear-gradient(180deg, {{rule_css}});
+        --heading: "{{heading}}", serif; --body: "{{body}}", sans-serif;
+        --safe-x: {{safe_x}}px; --safe-y: {{safe_y}}px;
+        --kicker-track: {{kicker_tracking}}em; --heading-track: {{heading_tracking}}em;
+      }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { width: {{W}}px; height: {{H}}px; overflow: hidden; background: transparent; }
+      #root { position: relative; width: 100%; height: 100%; background: transparent; }
+      #g { position: absolute; inset: 0; }
+      .kicker { font-family: var(--body); font-weight: 500; text-transform: uppercase;
+                letter-spacing: var(--kicker-track); color: var(--accent2); }
+      .shadow { text-shadow: 0 2px 18px rgba(0,0,0,0.45); }
+{{CSS}}
+          .hl { color: {{accent_light}}; font-style: italic; }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="{{DUR}}" data-width="{{W}}" data-height="{{H}}">
+      <div id="g" class="clip" data-start="0" data-duration="{{DUR}}" data-track-index="0" data-track-kind="graphics">
+{{BODY}}
+      </div>
+    </div>
+    <script>
+      const D = {{DATA}};
+      const A = {{ANIM}};
+      const tl = gsap.timeline({ paused: true });
+      const OUT = D.duration - A.out - 0.05;
+{{SCRIPT}}
+      window.__timelines = window.__timelines || {};
+      window.__timelines["main"] = tl;
+    </script>
+  </body>
+</html>

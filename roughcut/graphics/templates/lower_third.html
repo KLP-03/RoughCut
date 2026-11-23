@@ -1,0 +1,20 @@
+<!--CSS-->
+      #glow { position: absolute; left: 0; bottom: 0; width: 1300px; height: 520px; opacity: 0;
+              background: radial-gradient(ellipse 70% 80% at 18% 100%, rgba(0,0,0,{{scrim_alpha}}) 0%, rgba(0,0,0,0) 70%); }
+      #lt { position: absolute; left: var(--safe-x); bottom: calc(var(--safe-y) + 40px); padding-left: 26px; }
+      #rule { position: absolute; left: 0; top: 4px; bottom: 4px; width: 3px; background: var(--rule-v); transform-origin: 50% 0%; }
+      #name { font-family: var(--heading); font-weight: 600; font-size: {{lower_name_size}}px; color: var(--text); line-height: 1.1; }
+      #title { margin-top: 10px; font-size: {{lower_title_size}}px; color: var(--label); }
+<!--BODY-->
+        <div id="glow"></div>
+        <div id="lt">
+          <div id="rule"></div>
+          <div id="name" class="shadow">{{text}}</div>
+          <div id="title" class="kicker shadow">{{subtext}}</div>
+        </div>
+<!--SCRIPT-->
+      tl.fromTo("#glow", { opacity: 0 }, { opacity: 1, duration: A.in }, 0.1)
+        .fromTo("#rule", { scaleY: 0 }, { scaleY: 1, duration: A.in, ease: A.ease_in }, 0.2)
+        .fromTo("#name", { opacity: 0, x: -24 }, { opacity: 1, x: 0, duration: A.in, ease: A.ease_in }, 0.3)
+        .fromTo("#title", { opacity: 0, x: -24 }, { opacity: 1, x: 0, duration: A.in, ease: A.ease_in }, 0.3 + A.stagger)
+        .to(["#name", "#title", "#rule", "#glow"], { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);

@@ -1,0 +1,30 @@
+<!--CSS-->
+      #scrim { position: absolute; inset: 0; opacity: 0;
+               background: linear-gradient({{scrim_dir}}, rgba(0,0,0,{{scrim_alpha}}) 0%, rgba(0,0,0,{{scrim_half}}) 38%, rgba(0,0,0,0) 62%); }
+      #box { position: absolute; top: 50%; {{side}}: var(--safe-x); width: 620px; transform: translateY(-50%); text-align: {{side}}; }
+      #k { font-size: 18px; color: var(--label); }
+      #h { margin-top: 12px; font-family: var(--heading); font-weight: 600; font-size: 46px; line-height: 1.12; color: var(--text); }
+      #rule { height: 2px; width: 110px; margin: 20px 0 22px; background: var(--rule); {{rule_align}} transform-origin: {{side}} 50%; }
+      .item { display: flex; {{row_dir}} align-items: baseline; gap: 18px; padding: 9px 0; }
+      .item .n { font-family: var(--body); font-weight: 500; font-size: 15px; letter-spacing: 0.2em; color: var(--accent2); min-width: 28px; }
+      .item .t { font-family: var(--heading); font-size: 31px; line-height: 1.2; color: var(--text); }
+<!--BODY-->
+        <div id="scrim"></div>
+        <div id="box">
+          <div id="k" class="kicker shadow">{{kicker}}</div>
+          <div id="h" class="shadow">{{text}}</div>
+          <div id="rule"></div>
+{{ITEMS}}
+        </div>
+<!--SCRIPT-->
+      tl.fromTo("#scrim", { opacity: 0 }, { opacity: 1, duration: A.in }, 0)
+        .fromTo("#k", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.15)
+        .fromTo("#h", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.15 + A.stagger)
+        .fromTo("#rule", { scaleX: 0 }, { scaleX: 1, duration: A.in, ease: A.ease_in }, 0.3);
+      // each item fades in when she says it; the newest one is lit, earlier ones settle to white
+      D.reveals.forEach((t, i) => {
+        tl.fromTo("#item" + i, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, t)
+          .fromTo("#item" + i + " .t", { color: D.lit }, { color: D.lit, duration: 0.01 }, t);
+        if (i > 0) tl.to("#item" + (i - 1) + " .t", { color: D.plain, duration: 0.4 }, t);
+      });
+      tl.to(["#box", "#scrim"], { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);

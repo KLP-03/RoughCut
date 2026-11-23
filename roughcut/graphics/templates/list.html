@@ -1,0 +1,29 @@
+<!--CSS-->
+      #scrim { position: absolute; inset: 0; background: rgba(0,0,0,{{scrim_alpha}}); opacity: 0; }
+      #box { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 1300px; }
+      #k { font-size: 20px; }
+      #h { margin-top: 14px; font-family: var(--heading); font-weight: 600; font-size: {{bullet_heading_size}}px; text-transform: uppercase;
+           letter-spacing: var(--heading-track); color: var(--text); line-height: 1.15; }
+      #rule { height: 2px; width: 140px; margin: 26px 0 30px; background: var(--rule); transform-origin: 0 50%; }
+      .item { display: flex; align-items: baseline; gap: 26px; padding: {{item_pad}}px 0; border-bottom: 1px solid rgba(255,255,255,0.12); }
+      .item:last-child { border-bottom: none; }
+      .item .n { font-family: var(--body); font-weight: 500; font-size: 18px; letter-spacing: 0.2em; color: var(--accent2); min-width: 34px; }
+      .item .t { font-family: var(--heading); font-size: {{item_size}}px; color: {{item_color}}; line-height: 1.22; }
+      .item .lab { display: block; font-family: var(--body); font-weight: 500; font-size: 17px; letter-spacing: 0.24em;
+                   text-transform: uppercase; color: var(--accent2); margin-bottom: 6px; }
+      .item .t .hl { color: var(--accent); font-style: italic; }
+<!--BODY-->
+        <div id="scrim"></div>
+        <div id="box">
+          <div id="k" class="kicker">{{kicker}}</div>
+          <div id="h">{{text}}</div>
+          <div id="rule"></div>
+{{ITEMS}}
+        </div>
+<!--SCRIPT-->
+      tl.fromTo("#scrim", { opacity: 0 }, { opacity: 1, duration: A.in }, 0)
+        .fromTo("#k", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.15)
+        .fromTo("#h", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.15 + A.stagger)
+        .fromTo("#rule", { scaleX: 0 }, { scaleX: 1, duration: A.in, ease: A.ease_in }, 0.3 + A.stagger);
+      D.reveals.forEach((t, i) => tl.fromTo("#item" + i, { opacity: 0, x: -20 }, { opacity: 1, x: 0, duration: A.in, ease: A.ease_in }, t));
+      tl.to("#box, #scrim", { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);

@@ -1,0 +1,19 @@
+<!--CSS-->
+      #scrim { position: absolute; inset: 0; background: rgba(0,0,0,{{scrim_alpha}}); opacity: 0; }
+      #box { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 1400px; text-align: center; }
+      #main { font-family: var(--heading); font-weight: 400; font-size: {{statement_size}}px; line-height: 1.2; color: var(--text); }
+      #rule { height: 2px; width: 120px; margin: 40px auto 26px; background: var(--rule); }
+      #k { font-size: 18px; }
+<!--BODY-->
+        <div id="scrim"></div>
+        <div id="box">
+          <div id="main">{{text}}</div>
+          <div id="rule"></div>
+          <div id="k" class="kicker">{{subtext}}</div>
+        </div>
+<!--SCRIPT-->
+      tl.fromTo("#scrim", { opacity: 0 }, { opacity: 1, duration: A.in }, 0)
+        .fromTo("#main", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in + 0.3, ease: A.ease_in }, 0.25)
+        .fromTo("#rule", { scaleX: 0 }, { scaleX: 1, duration: A.in, ease: A.ease_in }, 0.6)
+        .fromTo("#k", { opacity: 0 }, { opacity: 1, duration: A.in }, 0.75)
+        .to("#box, #scrim", { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);

@@ -1,0 +1,17 @@
+<!--CSS-->
+      #bg { position: absolute; inset: 0; background: #0b0b0f; }
+      #frame { position: absolute; inset: 60px; border: 2px dashed rgba(255,255,255,0.25); border-radius: 8px; }
+      #box { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 1500px; text-align: center; }
+      #k { font-family: var(--body); font-weight: 600; font-size: 26px; letter-spacing: 0.4em; color: #ff5a6e; }
+      #main { margin-top: 26px; font-family: var(--heading); font-weight: 600; font-size: 72px; color: var(--text); line-height: 1.15; }
+      #sub { margin-top: 24px; font-family: var(--body); font-size: 26px; color: rgba(255,255,255,0.6); line-height: 1.5; }
+<!--BODY-->
+        <div id="bg"></div>
+        <div id="frame"></div>
+        <div id="box">
+          <div id="k">{{kicker}}</div>
+          <div id="main">{{text}}</div>
+          <div id="sub">{{subtext}}</div>
+        </div>
+<!--SCRIPT-->
+      tl.set("#bg", { opacity: 1 }, 0);

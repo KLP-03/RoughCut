@@ -1,0 +1,127 @@
+"""Write a DaVinci Resolve script that puts a part's graphics onto a DUPLICATE of its timeline.
+
+The original timeline is never changed. Each graphic is its own clip (V2 side graphics, V3 full screen,
+V4 placeholders), placed at its exact frame with the method proven in the Step 1 test (no ripple).
+Emphasis rows, placeholders and edit-list notes become timeline markers.
+"""
+import json
+from pathlib import Path
+
+from .editlist import TYPES
+from .render import TEMPLATE_FOR
+from .timecode import START, sec_to_frame, tc_to_frames, tc_to_sec
+
+MARKER_COLOR = {"emphasis": "Purple", "placeholder": "Red", "note": "Yellow", "jumpcut": "Red"}
+
+SCRIPT = r'''# roughcut graphics mode: add graphics to a duplicate of "__TIMELINE__".
+# Open the project in Resolve, then Workspace > Console (Py3) and run:
+#   exec(open("__PATH__").read())
+# Your original timeline is not changed. Re-running makes a fresh duplicate.
+import json
+
+PLAN = json.loads(r"""__PLAN__""")
+
+
+def get_resolve():
+    for getter in (lambda: resolve, lambda: app.GetResolve()):
+        try:
+            return getter()
+        except NameError:
+            pass
+    import DaVinciResolveScript as bmd
+    return bmd.scriptapp("Resolve")
+
+
+rv = get_resolve()
+rv.OpenPage("edit")
+project = rv.GetProjectManager().GetCurrentProject()
+pool = project.GetMediaPool()
+
+src = None
+for i in range(1, project.GetTimelineCount() + 1):
+    tl = project.GetTimelineByIndex(i)
+    if " ".join(tl.GetName().split()) == " ".join(PLAN["timeline"].split()):
+        src = tl
+        break
+if src is None:
+    raise SystemExit("No timeline named " + repr(PLAN["timeline"]) + " in this project.")
+
+names = {project.GetTimelineByIndex(i).GetName() for i in range(1, project.GetTimelineCount() + 1)}
+new_name, n = PLAN["timeline"] + " + graphics", 2
+while new_name in names:
+    new_name, n = PLAN["timeline"] + " + graphics (%d)" % n, n + 1
+project.SetCurrentTimeline(src)
+tl = src.DuplicateTimeline(new_name)
+if not tl:
+    raise SystemExit("Resolve could not duplicate the timeline.")
+project.SetCurrentTimeline(tl)
+print("Working on", repr(new_name), "(original untouched)")
+while tl.GetTrackCount("video") < PLAN["tracks"]:
+    tl.AddTrack("video")
+
+folder = pool.AddSubFolder(pool.GetRootFolder(), new_name)
+if folder:
+    pool.SetCurrentFolder(folder)
+items = {}
+for clip in PLAN["clips"]:
+    got = pool.ImportMedia([clip["path"]])
+    if not got:
+        print("  could not import", clip["path"])
+        continue
+    item = got[0]
+    props = item.GetClipProperty() or {}
+    key = next((k for k in props if "alpha" in k.lower()), None)
+    if key:
+        item.SetClipProperty(key, "Straight")  # renders are straight alpha (proven in the Step 1 test)
+    items[clip["id"]] = item
+
+start = tl.GetStartFrame()
+placed = 0
+for clip in PLAN["clips"]:
+    item = items.get(clip["id"])
+    if not item:
+        continue
+    info = {"mediaPoolItem": item, "startFrame": 0, "endFrame": clip["frames"] - 1,
+            "trackIndex": clip["track"], "recordFrame": start + clip["offset"], "mediaType": 1}
+    got = pool.AppendToTimeline([info])
+    if got:
+        placed += 1
+    else:
+        print("  could not place", clip["id"])
+print("Placed %d of %d graphics." % (placed, len(PLAN["clips"])))
+
+for m in PLAN["markers"]:
+    ok = tl.AddMarker(m["offset"], m["color"], m["name"], m["note"], max(1, m["frames"]))
+    if not ok:
+        print("  marker not added at", m["tc"], "(another marker may already be on that frame)")
+print("Added %d markers. Done." % len(PLAN["markers"]))
+'''
+
+
+def write_script(rows: list[dict], renders_dir: Path, timeline: str, out_path: Path, extra_markers=None) -> Path:
+    renders_dir = Path(renders_dir)
+    clips, markers = [], []
+    for r in rows:
+        if not r["include"]:
+            continue
+        off = tc_to_frames(r["start"]) - START
+        frames = max(1, tc_to_frames(r["end"]) - tc_to_frames(r["start"])) if r["end"] else 1
+        if r["type"] in TEMPLATE_FOR:
+            path = renders_dir / f"{r['id']}_{r['type']}.mov"
+            if not path.exists():
+                raise SystemExit(f"Missing render for {r['id']}: run the render step first.")
+            clips.append({"id": r["id"], "path": str(path.resolve()), "track": TYPES[r["type"]],
+                          "offset": off, "frames": frames})
+        if r["type"] in ("emphasis", "placeholder") or r["notes"]:
+            kind = r["type"] if r["type"] in ("emphasis", "placeholder") else "note"
+            label = {"emphasis": "Emphasis: " + r["text"], "placeholder": "Placeholder: " + r["text"]}.get(kind, r["id"])
+            markers.append({"offset": off, "frames": frames if kind != "note" else 1, "color": MARKER_COLOR[kind],
+                            "name": label[:60], "note": (r["notes"] or r["subtext"] or r["text"])[:500], "tc": r["start"]})
+    for m in extra_markers or []:
+        markers.append(m)
+    plan = {"timeline": timeline, "tracks": max([c["track"] for c in clips] + [3]), "clips": clips, "markers": markers}
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    text = SCRIPT.replace("__TIMELINE__", timeline).replace("__PATH__", str(out_path.resolve()))
+    out_path.write_text(text.replace("__PLAN__", json.dumps(plan, indent=1)))
+    return out_path
