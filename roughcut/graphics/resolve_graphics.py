@@ -56,8 +56,12 @@ if not tl:
     raise SystemExit("Resolve could not duplicate the timeline.")
 project.SetCurrentTimeline(tl)
 print("Working on", repr(new_name), "(original untouched)")
-while tl.GetTrackCount("video") < PLAN["tracks"]:
-    tl.AddTrack("video")
+for _ in range(10):  # add video tracks until there are enough (bounded, never loops forever)
+    if tl.GetTrackCount("video") >= PLAN["tracks"]:
+        break
+    if not tl.AddTrack("video"):
+        tl.AddTrack("video", "")
+print("Video tracks on the new timeline:", tl.GetTrackCount("video"), "(need %d)" % PLAN["tracks"])
 
 folder = pool.AddSubFolder(pool.GetRootFolder(), new_name)
 if folder:
@@ -87,7 +91,7 @@ for clip in PLAN["clips"]:
     if got:
         placed += 1
     else:
-        print("  could not place", clip["id"])
+        print("  could not place", clip["id"], "on V%d" % clip["track"])
 print("Placed %d of %d graphics." % (placed, len(PLAN["clips"])))
 
 for m in PLAN["markers"]:

@@ -19,8 +19,10 @@ def _frames(video: Path, hwaccel: bool = True):
         cmd += ["-hwaccel", "auto"]
     cmd += ["-i", str(video), "-an", "-vf", f"scale={W}:{H},format=gray", "-f", "rawvideo", "-"]
     probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
-                            "-of", "csv=p=0", str(video)], capture_output=True, text=True).stdout.strip()
-    num, _, den = probe.partition("/")
+                            "-of", "csv=p=0", str(video)], capture_output=True, text=True).stdout
+    # some files report the rate more than once (extra lines, timecode tracks): take the first real value
+    rate = next((x for x in probe.split() if x != "0/0"), "24000/1001")
+    num, _, den = rate.partition("/")
     fps = float(num) / float(den or 1)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     size = W * H
