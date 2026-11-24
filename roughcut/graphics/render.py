@@ -21,7 +21,7 @@ REPO_GRAPHICS = HERE.parents[1] / "graphics"     # repo/graphics: local node ins
 TEMPLATE_FOR = {
     "lower_third": "lower_third", "chip": "lower_third", "callout": "callout", "statement": "statement",
     "section_break": "section_break", "bullets": "list", "preview": "list", "recap": "list",
-    "assignment": "list", "list_side": "list_side", "placeholder": "placeholder",
+    "assignment": "list", "list_side": "list_side", "placeholder": "placeholder", "snake": "snake",
 }
 
 
@@ -78,7 +78,7 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
         "kicker": _esc(row["kicker"]), "text": _esc(row["text"]), "subtext": _esc(row["subtext"]),
     })
     if kind == "chip":  # small series label: title large, "2 of 4" style label under it
-        local.update({"lower_name_size": 40, "lower_title_size": 17, "subtext": _esc(row["kicker"] or row["subtext"])})
+        local.update({"lower_name_size": 64, "lower_title_size": 26, "subtext": _esc(row["kicker"] or row["subtext"])})
     if kind in ("bullets", "preview", "recap", "assignment"):
         style = {"bullets": (c["accent"], 44, 12), "preview": (c["text"], 40, 12),
                  "recap": (c["text"], 34, 12), "assignment": (c["text"], 38, 12)}[kind]
@@ -90,10 +90,44 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
             num = "" if kind == "recap" else f'<span class="n">{i + 1:02d}</span>'
             rows_html.append(f'          <div class="item" id="item{i}">{num}<span class="t">{lab_html}{_esc(txt.strip())}</span></div>')
         local["ITEMS"] = "\n".join(rows_html)
+    focus = None
     if kind == "list_side":
-        local["ITEMS"] = "\n".join(
-            f'          <div class="item" id="item{i}"><span class="n">{i + 1:02d}</span><span class="t">{_esc(s)}</span></div>'
+        # "Label :: text" items get a small label above and no numbers (half-screen recap).
+        # One item starting with ">" is pulled out of the list later: the first reveal after the items is
+        # when it is pulled out, the next is when the definition (subtext) appears beside it.
+        labelled = any("::" in s for s in items)
+        rows_html = []
+        for i, s in enumerate(items):
+            if s.startswith(">"):
+                focus, s = i, s[1:].strip()
+            lab, _, txt = s.partition("::") if "::" in s else ("", "", s)
+            lab_html = f'<span class="lab">{_esc(lab.strip())}</span>' if lab.strip() else ""
+            num = "" if labelled else f'<span class="n">{i + 1:02d}</span>'
+            dfn = f'<span class="def">{_esc(row["subtext"])}</span>' if i == focus and row["subtext"] else ""
+            rows_html.append(f'          <div class="item{" labelled" if labelled else ""}" id="item{i}">{num}'
+                             f'<span class="t">{lab_html}{_esc(txt.strip())}{dfn}</span></div>')
+        local["ITEMS"] = "\n".join(rows_html)
+    snake = {}
+    if kind == "snake":  # winding path of numbered items (e.g. the 14 dimensions): rows of items joined by half-turns
+        pal = c.get("snake", ["#FF4FD8", "#D946EF", "#6D28D9", "#6366F1", "#22D3EE"])
+        nrow = max(len(items) - 2, 3)
+        counts = [nrow // 3 + (1 if k < nrow % 3 else 0) for k in range(3)]
+        x0, x1, r, ys = 330, 1590, 115, (340, 570, 800)
+        local["PATH"] = (f"M{x0},{ys[0]} H{x1} A{r},{r} 0 0 1 {x1},{ys[1]} H{x0} A{r},{r} 0 0 0 {x0},{ys[2]} H{x1}")
+        local["SEGMENTS"] = "\n".join(
+            f'          <path id="seg{i}" d="{local["PATH"]}" fill="none" stroke="{pal[i % len(pal)]}" stroke-width="124" '
+            f'stroke-dasharray="0 1 0 99999"/>' for i in range(len(items)))
+        local["CAP_A"], local["CAP_B"] = pal[0], pal[(len(items) - 1) % len(pal)]
+        local["LABELS"] = "\n".join(
+            f'        <div class="lab" id="lab{i}">{_esc(s)}</div><div class="num" id="num{i}">{i + 1:02d}</div>'
             for i, s in enumerate(items))
+        snake = {"row_len": x1 - x0, "radius": r,
+                 "pieces": [{"count": counts[0]}, {"count": 1, "curve": 1}, {"count": counts[1]}, {"count": 1, "curve": 1},
+                            {"count": counts[2]}],
+                 "side_of": {}}
+        img = c.get("section_image")
+        if img and (p["_dir"] / img).exists():
+            extra.append((p["_dir"] / img, "section_bg.png"))
     if kind == "section_break":
         cur, _, tot = (row["items"] or "0/0").partition("/")
         cur, tot = int(cur or 0), int(tot or 0)
@@ -115,7 +149,11 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
     css, body = _fill(css, {**values, **local}), _fill(body, local)
     anim = {k: a.get(k, d) for k, d in (("in", 0.6), ("out", 0.45), ("ease_in", "power3.out"),
                                         ("ease_out", "power2.in"), ("stagger", 0.12), ("rise", 14))}
-    data = {"duration": dur, "reveals": reveals, "lit": c.get("accent_light", c["accent"]), "plain": c["text"]}
+    n = len(items)
+    data = {"duration": dur, "reveals": reveals[:n] if kind == "list_side" else reveals,
+            "lit": c.get("accent_light", c["accent"]), "plain": c["text"],
+            "focus": focus, "focus_at": reveals[n] if focus is not None and len(reveals) > n else None,
+            "def_at": reveals[n + 1] if focus is not None and len(reveals) > n + 1 else None, **snake}
     page = _fill((TEMPLATES / "_base.html").read_text(), {
         **values, "CSS": css, "BODY": body, "SCRIPT": script, "DATA": json.dumps(data), "ANIM": json.dumps(anim)})
     return page, extra

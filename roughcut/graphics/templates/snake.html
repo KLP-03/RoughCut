@@ -1,0 +1,59 @@
+<!--CSS-->
+      #bg { position: absolute; inset: 0; opacity: 0; background: linear-gradient(180deg, {{bg0}} 0%, #2a1f8f 55%, {{bg3}} 100%); }
+      #img { position: absolute; inset: 0; background: url("assets/section_bg.png") center / cover no-repeat; opacity: 0; transform-origin: 50% 50%; }
+      #dim { position: absolute; inset: 0; background: rgba(0,0,0,0.28); opacity: 0; }
+      #title { position: absolute; left: 0; right: 0; top: 112px; text-align: center; font-family: var(--heading); font-weight: 700;
+               font-size: 58px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text); }
+      #title .hl { font-style: normal; }
+      #track { position: absolute; inset: 0; }
+      .lab { position: absolute; transform: translate(-50%, -50%); text-align: center; font-family: var(--body); font-weight: 700;
+             font-size: 21px; line-height: 1.15; color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,0.35); white-space: nowrap; }
+      .lab.curve { font-size: 17px; white-space: nowrap; }
+      .num { position: absolute; transform: translate(-50%, -50%); width: 58px; height: 58px; border-radius: 50%;
+             background: rgba(255,255,255,0.22); display: flex; align-items: center; justify-content: center;
+             font-family: var(--body); font-weight: 700; font-size: 21px; color: #fff; }
+<!--BODY-->
+        <div id="bg"></div>
+        <div id="img"></div>
+        <div id="dim"></div>
+        <div id="title" class="shadow">{{text}}</div>
+        <svg id="track" viewBox="0 0 1920 1080" width="1920" height="1080">
+          <path id="base" d="{{PATH}}" fill="none" stroke="rgba(10,6,40,0.45)" stroke-width="124" stroke-linecap="round"/>
+          <circle id="capA" r="62" fill="{{CAP_A}}" opacity="0"/>
+          <circle id="capB" r="62" fill="{{CAP_B}}" opacity="0"/>
+{{SEGMENTS}}
+        </svg>
+{{LABELS}}
+<!--SCRIPT-->
+      // The snake: one path through three rows joined by two half-turns. Each dimension is a coloured stretch of
+      // that path that draws itself in order, then its name and number pop in, like the Mod 2 slide but in motion.
+      const base = document.getElementById("base"), total = base.getTotalLength();
+      const n = D.reveals.length, rowLen = D.row_len, curveLen = Math.PI * D.radius;
+      const bounds = []; let pos = 0;
+      D.pieces.forEach(p => {
+        const each = (p.curve ? curveLen : rowLen) / p.count;
+        for (let k = 0; k < p.count; k++) { bounds.push([pos, each, !!p.curve]); pos += each; }
+      });
+      const a = base.getPointAtLength(0), b = base.getPointAtLength(total);
+      document.getElementById("capA").setAttribute("cx", a.x); document.getElementById("capA").setAttribute("cy", a.y);
+      document.getElementById("capB").setAttribute("cx", b.x); document.getElementById("capB").setAttribute("cy", b.y);
+      tl.fromTo("#bg", { opacity: 0 }, { opacity: 1, duration: 0.4 }, 0)
+        .fromTo("#img", { opacity: 0, scale: 1.04 }, { opacity: 1, scale: 1, duration: 1.2, ease: "power2.out" }, 0)
+        .fromTo("#dim", { opacity: 0 }, { opacity: 1, duration: 0.6 }, 0)
+        .fromTo("#title", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.25)
+        .fromTo("#base", { opacity: 0 }, { opacity: 1, duration: 0.5 }, 0.5);
+      bounds.forEach(([s, len, curve], i) => {
+        const seg = document.getElementById("seg" + i), lab = document.getElementById("lab" + i), num = document.getElementById("num" + i);
+        const mid = base.getPointAtLength(s + (curve ? len / 2 : (len - 70) / 2)), end = base.getPointAtLength(s + len - 40);
+        lab.style.left = mid.x + "px"; lab.style.top = mid.y + "px";
+        num.style.left = end.x + "px"; num.style.top = end.y + "px";
+        if (curve) { lab.classList.add("curve"); lab.innerHTML = lab.innerHTML.replace("-", "-<br>"); num.style.left = (end.x + (D.side_of[i] || 0)) + "px"; }
+        const t = D.reveals[i], next = i + 1 < n ? D.reveals[i + 1] : t + 0.35, dur = Math.max(0.2, Math.min(0.6, next - t));
+        tl.fromTo(seg, { attr: { "stroke-dasharray": `0 ${s} 0 ${total + 10}` } },
+                       { attr: { "stroke-dasharray": `0 ${s} ${len} ${total + 10}` }, duration: dur, ease: "none" }, t);
+        if (i === 0) tl.fromTo("#capA", { opacity: 0 }, { opacity: 1, duration: 0.15 }, t);
+        if (i === n - 1) tl.fromTo("#capB", { opacity: 0 }, { opacity: 1, duration: 0.15 }, t + dur - 0.05);
+        tl.fromTo(num, { opacity: 0, scale: 0.6 }, { opacity: 1, scale: 1, duration: 0.35, ease: "back.out(2)" }, t + dur * 0.7)
+          .fromTo(lab, { opacity: 0, y: 8 }, { opacity: 1, y: 0, duration: 0.4, ease: A.ease_in }, t + dur * 0.5);
+      });
+      tl.to(["#title", "#track", ".lab", ".num", "#img", "#bg", "#dim"], { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);

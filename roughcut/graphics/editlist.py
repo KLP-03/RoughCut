@@ -13,11 +13,11 @@ COLUMNS = ["id", "include", "start", "end", "type", "kicker", "text", "subtext",
 TYPES = {
     "lower_third": 2, "callout": 2, "list_side": 2, "chip": 2,
     "statement": 3, "bullets": 3, "preview": 3, "recap": 3, "assignment": 3,
-    "section_break": 3, "slide_content": 3,
+    "section_break": 3, "slide_content": 3, "snake": 3,
     "placeholder": 4,
     "emphasis": 0,          # timeline marker only: James places a Motion Text Pro animation by hand
 }
-FULLSCREEN = {"statement", "bullets", "preview", "recap", "assignment", "section_break", "slide_content", "placeholder"}
+FULLSCREEN = {"snake", "statement", "bullets", "preview", "recap", "assignment", "section_break", "slide_content", "placeholder"}
 
 
 def split_items(s: str) -> list[str]:
