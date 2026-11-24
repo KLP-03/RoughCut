@@ -57,4 +57,5 @@ def detect(video: Path, min_change: float = 6.0, angle: float = 28.0, hwaccel: b
 
 
 def save(cuts: list[dict], path: Path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)   # the part's graphics folder may not exist yet on a first run
     Path(path).write_text(json.dumps(cuts, indent=1))
