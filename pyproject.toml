@@ -10,13 +10,13 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "James Hortman" }]
-dependencies = ["faster-whisper>=1.0", "anthropic>=2.8", "opencv-python-headless>=4.8,<5", "numpy", "tomli>=2; python_version < '3.11'"]
+dependencies = ["faster-whisper>=1.0", "anthropic>=2.8", "opencv-python-headless>=4.8,<5", "numpy", "pillow>=10", "tomli>=2; python_version < '3.11'"]
 
 [project.scripts]
 roughcut = "roughcut.cli:main"
 
 [tool.setuptools]
-packages = ["roughcut", "roughcut.graphics"]
+packages = ["roughcut", "roughcut.graphics", "roughcut.series"]
 
 [tool.setuptools.package-data]
 "roughcut.graphics" = ["templates/*.html"]
