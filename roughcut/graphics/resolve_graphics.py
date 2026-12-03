@@ -40,7 +40,7 @@ pool = project.GetMediaPool()
 src = None
 for i in range(1, project.GetTimelineCount() + 1):
     tl = project.GetTimelineByIndex(i)
-    if " ".join(tl.GetName().split()) == " ".join(PLAN["timeline"].split()):
+    if " ".join(tl.GetName().split()).lower() == " ".join(PLAN["timeline"].split()).lower():  # ignore case and spacing
         src = tl
         break
 if src is None:
