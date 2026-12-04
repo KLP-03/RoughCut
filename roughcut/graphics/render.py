@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .editlist import split_items
+from .editlist import options as row_options, split_items
 from .profile import font_files
 from .timecode import tc_to_sec
 
@@ -22,7 +22,26 @@ TEMPLATE_FOR = {
     "lower_third": "lower_third", "chip": "lower_third", "callout": "callout", "statement": "statement",
     "section_break": "section_break", "bullets": "list", "preview": "list", "recap": "list",
     "assignment": "list", "list_side": "list_side", "placeholder": "placeholder", "snake": "snake",
+    "panel": "panel", "lower_icon": "lower_icon", "snake_bar": "snake_bar",
 }
+ICONS = HERE / "icons" / "outline"     # Tabler icons (MIT), outline style
+
+
+def icon_svg(name: str) -> str:
+    """Inline SVG for an icon name (e.g. "map-pin"); empty if the name is unknown."""
+    f = ICONS / f"{(name or '').strip()}.svg"
+    if not name or not f.exists():
+        return ""
+    svg = f.read_text()
+    return svg[svg.index("<svg"):].replace("\n", " ")
+
+
+def split_item(s: str):
+    """One list item: "Label :: text ~ sub-line @icon" -> (label, text, sub, icon). Every part but text is optional."""
+    s, icon = (s.rsplit("@", 1) + [""])[:2] if " @" in s or s.startswith("@") else (s, "")
+    lab, _, s = s.partition("::") if "::" in s else ("", "", s)
+    txt, _, sub = s.partition(" ~ ")
+    return lab.strip(), txt.strip(), sub.strip(), icon.strip()
 
 
 def _fill(text: str, values: dict) -> str:
@@ -79,6 +98,7 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
     })
     if kind == "chip":  # small series label: title large, "2 of 4" style label under it
         local.update({"lower_name_size": 64, "lower_title_size": 26, "subtext": _esc(row["kicker"] or row["subtext"])})
+    opts_b = row_options(row)
     if kind in ("bullets", "preview", "recap", "assignment"):
         style = {"bullets": (c["accent"], 44, 12), "preview": (c["text"], 40, 12),
                  "recap": (c["text"], 34, 12), "assignment": (c["text"], 38, 12)}[kind]
@@ -87,12 +107,17 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
         for i, s in enumerate(items):
             lab, _, txt = s.partition("::") if "::" in s else ("", "", s)
             lab_html = f'<span class="lab">{_esc(lab.strip())}</span>' if lab.strip() else ""
-            num = "" if kind == "recap" else f'<span class="n">{i + 1:02d}</span>'
+            num = "" if (kind == "recap" or (kind != "preview" and opts_b.get("nums", "on").lower() in ("off", "no", "0"))) else f'<span class="n">{i + int(opts_b.get("start", 1) or 1):02d}</span>'
             rows_html.append(f'          <div class="item" id="item{i}">{num}<span class="t">{lab_html}{_esc(txt.strip())}</span></div>')
         local["ITEMS"] = "\n".join(rows_html)
     focus = None
+    opts = row_options(row)
+    start_n = int(opts.get("start", 1) or 1)
+    nums_on = opts.get("nums", "on").lower() not in ("off", "no", "0")
     if kind == "list_side":
         # "Label :: text" items get a small label above and no numbers (half-screen recap).
+        # "text ~ sub-line" adds a smaller line under the item. options: start=N continues numbering, nums=off hides it,
+        # window=N keeps only the newest N items on screen (older ones scroll away).
         # One item starting with ">" is pulled out of the list later: the first reveal after the items is
         # when it is pulled out, the next is when the definition (subtext) appears beside it.
         labelled = any("::" in s for s in items)
@@ -100,31 +125,99 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
         for i, s in enumerate(items):
             if s.startswith(">"):
                 focus, s = i, s[1:].strip()
-            lab, _, txt = s.partition("::") if "::" in s else ("", "", s)
-            lab_html = f'<span class="lab">{_esc(lab.strip())}</span>' if lab.strip() else ""
-            num = "" if labelled else f'<span class="n">{i + 1:02d}</span>'
+            lab, txt, sub, _ = split_item(s)
+            lab_html = f'<span class="lab">{_esc(lab)}</span>' if lab else ""
+            sub_html = f'<span class="sub">{_esc(sub)}</span>' if sub else ""
+            num = "" if (labelled or not nums_on) else f'<span class="n">{i + start_n:02d}</span>'
             dfn = f'<span class="def">{_esc(row["subtext"])}</span>' if i == focus and row["subtext"] else ""
             rows_html.append(f'          <div class="item{" labelled" if labelled else ""}" id="item{i}">{num}'
-                             f'<span class="t">{lab_html}{_esc(txt.strip())}{dfn}</span></div>')
+                             f'<span class="t">{lab_html}{_esc(txt)}{sub_html}{dfn}</span></div>')
         local["ITEMS"] = "\n".join(rows_html)
+    def_at = None
+    if kind == "panel":
+        # Opaque half screen (Resolve moves her video right). If there is one more reveal than items, the first one is
+        # when the definition (subtext) appears; otherwise it appears right after the title.
+        if len(split_items(row["reveals"])) > len(items):
+            def_at, reveals = reveals[0], reveals[1:]
+        else:
+            def_at = 0.8
+        if len(reveals) < len(items):
+            base = reveals[-1] if reveals else def_at + 1.0
+            reveals += [round(base + 0.35 * (i + 1), 3) for i in range(len(items) - len(reveals))]
+        rows_html = []
+        for i, s in enumerate(items):
+            lab, txt, sub, ic = split_item(s)
+            sub_html = f'<span class="sub">{_esc(sub)}</span>' if sub else ""
+            lab_html = f'<span class="lab" style="display:block;font-family:var(--body);font-size:13px;letter-spacing:0.22em;text-transform:uppercase;color:var(--accent2)">{_esc(lab)}</span>' if lab else ""
+            lead = (f'<span class="ic">{icon_svg(ic)}</span>' if ic and icon_svg(ic) else
+                    f'<span class="n">{i + start_n:02d}</span>' if nums_on else '<span class="dot"></span>')
+            rows_html.append(f'            <div class="item" id="item{i}">{lead}<span class="t">{lab_html}{_esc(txt)}{sub_html}</span></div>')
+        local["ITEMS"] = "\n".join(rows_html)
+        img = opts.get("image", "")
+        local["IMG"] = ""
+        if img:
+            ip = Path(img).expanduser()
+            if ip.exists():
+                extra.append((ip, "panel_image" + ip.suffix))
+                local["IMG"] = f'            <img id="img" src="assets/panel_image{ip.suffix}">'
+        local.update({"panel_w": int(opts.get("width", 940)), "title_size": 54 if len(row["text"]) < 28 else 44,
+                      "item_size": 30 if len(items) <= 5 else 26, "list_label": _esc(opts.get("label", ""))})
+    if kind == "lower_icon":
+        # One item: icon badge + kicker + text + subtext (icon from options icon=NAME).
+        # Several items ("Thumb-print @fingerprint | ..."): a row of icon chips that pop in on their reveals.
+        if len(items) > 1:
+            chips = []
+            for i, s in enumerate(items):
+                _, txt, _, ic = split_item(s)
+                chips.append(f'          <div class="chip" id="chip{i}"><div class="badge">{icon_svg(ic)}</div><div class="t shadow">{_esc(txt)}</div></div>')
+            rk = " · ".join(x for x in (_esc(row["kicker"]), _esc(row["text"])) if x)
+            local["BODY_INNER"] = (f'        <div id="rk" class="kicker shadow">{rk}</div>\n'
+                                   f'        <div id="row">\n' + "\n".join(chips) + "\n        </div>")
+        else:
+            local["BODY_INNER"] = (f'        <div id="lt"><div class="badge">{icon_svg(opts.get("icon", ""))}</div><div id="txt">'
+                                   f'<div id="k" class="kicker shadow">{_esc(row["kicker"])}</div>'
+                                   f'<div id="name" class="shadow">{_esc(row["text"])}</div>'
+                                   f'<div id="sub" class="shadow">{_esc(row["subtext"])}</div></div></div>')
+        local["name_size"] = 46 if len(row["text"]) < 40 else 38
+    if kind == "snake_bar":
+        pal = c.get("snake", ["#FF4FD8", "#D946EF", "#6D28D9", "#6366F1", "#22D3EE"])
+        local["SEGS"] = "\n".join(
+            f'          <div class="seg" id="seg{i}"><div class="fill" style="background:{pal[i % len(pal)]}"></div>'
+            f'<div class="num">{i + start_n:02d}</div></div>' for i in range(len(items)))
+        local["CURS"] = "\n".join(
+            f'        <div class="cur shadow" id="cur{i}"><span class="n">{i + start_n:02d}</span>{_esc(split_item(s)[1])}</div>'
+            for i, s in enumerate(items))
     snake = {}
     if kind == "snake":  # winding path of numbered items (e.g. the 14 dimensions): rows of items joined by half-turns
         pal = c.get("snake", ["#FF4FD8", "#D946EF", "#6D28D9", "#6366F1", "#22D3EE"])
-        nrow = max(len(items) - 2, 3)
-        counts = [nrow // 3 + (1 if k < nrow % 3 else 0) for k in range(3)]
-        x0, x1, r, ys = 330, 1590, 115, (340, 570, 800)
-        local["PATH"] = (f"M{x0},{ys[0]} H{x1} A{r},{r} 0 0 1 {x1},{ys[1]} H{x0} A{r},{r} 0 0 0 {x0},{ys[2]} H{x1}")
+        n_it = len(items)
+        R = 3 if n_it <= 16 else (4 if n_it <= 24 else 5)          # rows: long sets get more rows so each item has room
+        nrow = max(n_it - (R - 1), R)
+        counts = [nrow // R + (1 if k < nrow % R else 0) for k in range(R)]
+        x0, x1 = 330, 1590
+        ys = (340, 570, 800) if R == 3 else tuple(round(320 + k * (580 / (R - 1))) for k in range(R))
+        r = (ys[1] - ys[0]) / 2
+        stroke = min(124, round(2 * r * 0.8))
+        path = f"M{x0},{ys[0]} H{x1}"
+        for k in range(1, R):
+            right = k % 2 == 1
+            path += f" A{r},{r} 0 0 {1 if right else 0} {x1 if right else x0},{ys[k]} H{x0 if right else x1}"
+        local["PATH"] = path
+        local["STROKE"] = stroke
+        local["CAP_R"] = stroke // 2
         local["SEGMENTS"] = "\n".join(
-            f'          <path id="seg{i}" d="{local["PATH"]}" fill="none" stroke="{pal[i % len(pal)]}" stroke-width="124" '
+            f'          <path id="seg{i}" d="{local["PATH"]}" fill="none" stroke="{pal[i % len(pal)]}" stroke-width="{stroke}" '
             f'stroke-dasharray="0 1 0 99999"/>' for i in range(len(items)))
         local["CAP_A"], local["CAP_B"] = pal[0], pal[(len(items) - 1) % len(pal)]
         local["LABELS"] = "\n".join(
-            f'        <div class="lab" id="lab{i}">{_esc(s)}</div><div class="num" id="num{i}">{i + 1:02d}</div>'
+            f'        <div class="lab" id="lab{i}">{_esc(s)}</div><div class="num" id="num{i}">{i + start_n:02d}</div>'
             for i, s in enumerate(items))
-        snake = {"row_len": x1 - x0, "radius": r,
-                 "pieces": [{"count": counts[0]}, {"count": 1, "curve": 1}, {"count": counts[1]}, {"count": 1, "curve": 1},
-                            {"count": counts[2]}],
-                 "side_of": {}}
+        pieces = []
+        for k in range(R):
+            pieces.append({"count": counts[k]})
+            if k < R - 1:
+                pieces.append({"count": 1, "curve": 1})
+        snake = {"row_len": x1 - x0, "radius": r, "stroke": stroke, "pieces": pieces, "side_of": {}}
         img = c.get("section_image")
         if img and (p["_dir"] / img).exists():
             extra.append((p["_dir"] / img, "section_bg.png"))
@@ -150,10 +243,12 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
     anim = {k: a.get(k, d) for k, d in (("in", 0.6), ("out", 0.45), ("ease_in", "power3.out"),
                                         ("ease_out", "power2.in"), ("stagger", 0.12), ("rise", 14))}
     n = len(items)
-    data = {"duration": dur, "reveals": reveals[:n] if kind == "list_side" else reveals,
+    data = {"duration": dur, "reveals": reveals[:n] if kind in ("list_side", "panel") else reveals,
             "lit": c.get("accent_light", c["accent"]), "plain": c["text"],
             "focus": focus, "focus_at": reveals[n] if focus is not None and len(reveals) > n else None,
-            "def_at": reveals[n + 1] if focus is not None and len(reveals) > n + 1 else None, **snake}
+            "def_at": (def_at if kind == "panel" else reveals[n + 1] if focus is not None and len(reveals) > n + 1 else None),
+            "row": kind == "lower_icon" and n > 1,
+            "join_prev": "prev" in opts.get("join", ""), "join_next": "next" in opts.get("join", ""), "window": int(opts.get("window", 0) or 0), **snake}
     page = _fill((TEMPLATES / "_base.html").read_text(), {
         **values, "CSS": css, "BODY": body, "SCRIPT": script, "DATA": json.dumps(data), "ANIM": json.dumps(anim)})
     return page, extra

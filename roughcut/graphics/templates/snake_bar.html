@@ -1,0 +1,32 @@
+<!--CSS-->
+      #glow { position: absolute; left: 0; right: 0; bottom: 0; height: 380px; opacity: 0;
+              background: linear-gradient(0deg, rgba(0,0,0,{{scrim_alpha}}) 0%, rgba(0,0,0,0) 100%); }
+      #k { position: absolute; left: var(--safe-x); bottom: 236px; font-size: 18px; color: var(--accent2); }
+      .cur { position: absolute; left: var(--safe-x); bottom: 170px; font-family: var(--heading); font-weight: 600; font-size: 46px;
+             color: var(--text); opacity: 0; white-space: nowrap; }
+      .cur .n { font-family: var(--body); font-weight: 600; font-size: 22px; color: var(--accent2); letter-spacing: 0.12em; margin-right: 16px; }
+      #bar { position: absolute; left: var(--safe-x); right: var(--safe-x); bottom: 92px; height: 54px; border-radius: 27px;
+             background: rgba(10,6,40,0.55); overflow: hidden; display: flex; }
+      .seg { flex: 1; height: 100%; position: relative; border-right: 2px solid rgba(10,6,40,0.6); }
+      .seg .fill { position: absolute; inset: 0; transform-origin: left 50%; transform: scaleX(0); }
+      .seg .num { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-family: var(--body);
+                  font-weight: 700; font-size: 18px; color: rgba(255,255,255,0.35); }
+<!--BODY-->
+        <div id="glow"></div>
+        <div id="k" class="kicker shadow">{{text}}</div>
+{{CURS}}
+        <div id="bar">
+{{SEGS}}
+        </div>
+<!--SCRIPT-->
+      // A straight snake along the bottom: each segment fills as she names it; the current name shows above the bar.
+      tl.fromTo("#glow", { opacity: 0 }, { opacity: 1, duration: A.in }, 0)
+        .fromTo("#bar", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.1)
+        .fromTo("#k", { opacity: 0 }, { opacity: 1, duration: A.in }, 0.2);
+      D.reveals.forEach((t, i) => {
+        tl.to("#seg" + i + " .fill", { scaleX: 1, duration: 0.45, ease: "power2.out" }, t)
+          .to("#seg" + i + " .num", { color: "#ffffff", duration: 0.2 }, t + 0.2)
+          .fromTo("#cur" + i, { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.4, ease: A.ease_in }, t);
+        if (i > 0) tl.to("#cur" + (i - 1), { opacity: 0, y: -10, duration: 0.3 }, t);
+      });
+      tl.to(["#bar", "#k", ".cur", "#glow"], { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);

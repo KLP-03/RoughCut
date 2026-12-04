@@ -12,6 +12,8 @@
       .item.labelled .t { font-size: 27px; }
       .item .lab { display: block; font-family: var(--body); font-weight: 600; font-size: 13px; letter-spacing: 0.24em;
                    text-transform: uppercase; color: var(--accent2); margin-bottom: 3px; }
+      .item .sub { display: block; margin-top: 3px; font-family: var(--body); font-size: 19px; line-height: 1.32; color: #dcd6ee; }
+      #items { position: relative; }
       .item .def { position: absolute; left: 0; top: 100%; width: 520px; margin-top: 10px; font-style: italic;
                    font-size: 20px; line-height: 1.3; color: var(--accent-light, #e9b8ff); opacity: 0; }
 <!--BODY-->
@@ -20,7 +22,9 @@
           <div id="k" class="kicker shadow">{{kicker}}</div>
           <div id="h" class="shadow">{{text}}</div>
           <div id="rule"></div>
+          <div id="items"><div id="itemsIn">
 {{ITEMS}}
+          </div></div>
         </div>
 <!--SCRIPT-->
       tl.fromTo("#scrim", { opacity: 0 }, { opacity: 1, duration: A.in }, 0)
@@ -33,6 +37,18 @@
           .fromTo("#item" + i + " .t", { color: D.lit }, { color: D.lit, duration: 0.01 }, t);
         if (i > 0) tl.to("#item" + (i - 1) + " .t", { color: D.plain, duration: 0.4 }, t);
       });
+      // window=N: only the newest N items stay; as a new one comes in, the oldest fades and the list slides up
+      if (D.window && D.reveals.length > D.window) {
+        const it = D.reveals.map((_, i) => document.getElementById("item" + i)), W = D.window;
+        const top0 = it[0].offsetTop;
+        document.getElementById("items").style.height = (it[W - 1].offsetTop + it[W - 1].offsetHeight - top0) + "px";
+        document.getElementById("items").style.overflow = "hidden";
+        for (let i = W; i < it.length; i++) {
+          const t = D.reveals[i];
+          tl.to("#item" + (i - W), { opacity: 0, duration: 0.3 }, t - 0.1)
+            .to("#itemsIn", { y: -(it[i - W + 1].offsetTop - top0), duration: 0.45, ease: "power2.inOut" }, t - 0.1);
+        }
+      }
       // pull one item out: the rest fade away, it grows and lights up, then its definition appears beside it
       if (D.focus !== null && D.focus_at !== null) {
         const f = "#item" + D.focus, others = D.reveals.map((_, i) => "#item" + i).filter(x => x !== f);

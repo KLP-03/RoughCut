@@ -7,20 +7,19 @@
       #title .hl { font-style: normal; }
       #track { position: absolute; inset: 0; }
       .lab { position: absolute; transform: translate(-50%, -50%); text-align: center; font-family: var(--body); font-weight: 700;
-             font-size: 21px; line-height: 1.15; color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,0.35); white-space: nowrap; }
-      .lab.curve { font-size: 17px; white-space: nowrap; }
-      .num { position: absolute; transform: translate(-50%, -50%); width: 58px; height: 58px; border-radius: 50%;
-             background: rgba(255,255,255,0.22); display: flex; align-items: center; justify-content: center;
-             font-family: var(--body); font-weight: 700; font-size: 21px; color: #fff; }
+             font-size: 20px; line-height: 1.12; color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,0.35); white-space: normal; }
+      .num { position: absolute; transform: translate(-50%, -50%); width: 38px; height: 38px; border-radius: 50%;
+             background: rgba(10,6,40,0.75); box-shadow: 0 0 0 2px rgba(255,255,255,0.55); display: flex; align-items: center;
+             justify-content: center; font-family: var(--body); font-weight: 700; font-size: 16px; color: #fff; }
 <!--BODY-->
         <div id="bg"></div>
         <div id="img"></div>
         <div id="dim"></div>
         <div id="title" class="shadow">{{text}}</div>
         <svg id="track" viewBox="0 0 1920 1080" width="1920" height="1080">
-          <path id="base" d="{{PATH}}" fill="none" stroke="rgba(10,6,40,0.45)" stroke-width="124" stroke-linecap="round"/>
-          <circle id="capA" r="62" fill="{{CAP_A}}" opacity="0"/>
-          <circle id="capB" r="62" fill="{{CAP_B}}" opacity="0"/>
+          <path id="base" d="{{PATH}}" fill="none" stroke="rgba(10,6,40,0.45)" stroke-width="{{STROKE}}" stroke-linecap="round"/>
+          <circle id="capA" r="{{CAP_R}}" fill="{{CAP_A}}" opacity="0"/>
+          <circle id="capB" r="{{CAP_R}}" fill="{{CAP_B}}" opacity="0"/>
 {{SEGMENTS}}
         </svg>
 {{LABELS}}
@@ -44,10 +43,15 @@
         .fromTo("#base", { opacity: 0 }, { opacity: 1, duration: 0.5 }, 0.5);
       bounds.forEach(([s, len, curve], i) => {
         const seg = document.getElementById("seg" + i), lab = document.getElementById("lab" + i), num = document.getElementById("num" + i);
-        const mid = base.getPointAtLength(s + (curve ? len / 2 : (len - 70) / 2)), end = base.getPointAtLength(s + len - 40);
+        // label centred in its own stretch and wrapped to fit it; number sits on the top edge at the start of the stretch
+        const mid = base.getPointAtLength(s + len / 2);
+        const room = curve ? Math.min(D.stroke * 1.05, 130) : Math.max(70, len - 22);
+        lab.style.maxWidth = room + "px"; lab.style.width = "max-content";
+        const chars = lab.textContent.length;
+        lab.style.fontSize = (curve ? 15 : chars > 30 ? 15 : chars > 22 ? (len >= 210 ? 17 : 15) : len >= 210 ? 20 : len >= 160 ? 18 : 15) + "px";
         lab.style.left = mid.x + "px"; lab.style.top = mid.y + "px";
-        num.style.left = end.x + "px"; num.style.top = end.y + "px";
-        if (curve) { lab.classList.add("curve"); lab.innerHTML = lab.innerHTML.replace("-", "-<br>"); num.style.left = (end.x + (D.side_of[i] || 0)) + "px"; }
+        const np = base.getPointAtLength(s + Math.min(26, len * 0.18));
+        num.style.left = np.x + "px"; num.style.top = (curve ? np.y : np.y - D.stroke / 2) + "px";
         const t = D.reveals[i], next = i + 1 < n ? D.reveals[i + 1] : t + 0.35, dur = Math.max(0.2, Math.min(0.6, next - t));
         tl.fromTo(seg, { attr: { "stroke-dasharray": `0 ${s} 0 ${total + 10}` } },
                        { attr: { "stroke-dasharray": `0 ${s} ${len} ${total + 10}` }, duration: dur, ease: "none" }, t);

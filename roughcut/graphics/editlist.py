@@ -7,17 +7,28 @@ import csv
 from pathlib import Path
 
 COLUMNS = ["id", "include", "start", "end", "type", "kicker", "text", "subtext", "items", "reveals",
-           "side", "note_hold", "slide", "role", "reason", "notes"]
+           "side", "note_hold", "slide", "role", "reason", "notes", "options"]
 
 # graphic types and the Resolve track they go on (V1 is the multicam edit)
 TYPES = {
     "lower_third": 2, "callout": 2, "list_side": 2, "chip": 2,
     "statement": 3, "bullets": 3, "preview": 3, "recap": 3, "assignment": 3,
     "section_break": 3, "slide_content": 3, "snake": 3,
+    "panel": 2, "lower_icon": 2, "snake_bar": 2,   # panel = opaque half screen; Resolve shifts her video right under it
     "placeholder": 4,
     "emphasis": 0,          # timeline marker only: James places a Motion Text Pro animation by hand
 }
 FULLSCREEN = {"snake", "statement", "bullets", "preview", "recap", "assignment", "section_break", "slide_content", "placeholder"}
+
+
+def options(r: dict) -> dict:
+    """The options column: "key=value; key=value" (e.g. "start=8; nums=off; icon=map-pin; shift=right")."""
+    out = {}
+    for part in (r.get("options") or "").split(";"):
+        k, _, v = part.partition("=")
+        if k.strip():
+            out[k.strip().lower()] = v.strip()
+    return out
 
 
 def split_items(s: str) -> list[str]:

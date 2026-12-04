@@ -1,0 +1,49 @@
+<!--CSS-->
+      #pane { position: absolute; left: 0; top: 0; bottom: 0; width: {{panel_w}}px; overflow: hidden;
+              background: linear-gradient(160deg, #120a2e 0%, #1b0f45 45%, #0b0b14 100%); }
+      #pane:after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 3px; background: var(--rule-v); }
+      #box { position: absolute; left: var(--safe-x); right: 70px; top: 50%; transform: translateY(-50%); }
+      #k { font-size: 17px; color: var(--accent2); }
+      #h { margin-top: 12px; font-family: var(--heading); font-weight: 600; font-size: {{title_size}}px; line-height: 1.1; color: var(--text); }
+      #rule { height: 2px; width: 110px; margin: 20px 0 18px; background: var(--rule); transform-origin: left 50%; }
+      #def { font-family: var(--body); font-size: 25px; line-height: 1.45; color: #e6e1f5; }
+      #def .hl { font-style: normal; }
+      #lab { margin-top: 30px; font-family: var(--body); font-weight: 600; font-size: 14px; letter-spacing: 0.24em;
+             text-transform: uppercase; color: var(--accent2); }
+      #img { margin-top: 26px; width: 100%; max-height: 520px; object-fit: contain; border-radius: 10px; }
+      .item { display: flex; align-items: baseline; gap: 16px; padding: 8px 0; }
+      .item .n { font-family: var(--body); font-weight: 500; font-size: 14px; letter-spacing: 0.18em; color: var(--accent2); min-width: 26px; }
+      .item .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; transform: translateY(-4px); }
+      .item .t { font-family: var(--heading); font-size: {{item_size}}px; line-height: 1.22; color: var(--text); }
+      .item .sub { display: block; margin-top: 3px; font-family: var(--body); font-size: 19px; line-height: 1.35; color: #c9c2e3; }
+      .item .ic { width: 34px; height: 34px; flex: none; color: var(--accent); transform: translateY(6px); }
+<!--BODY-->
+        <div id="pane">
+          <div id="box">
+            <div id="k" class="kicker">{{kicker}}</div>
+            <div id="h">{{text}}</div>
+            <div id="rule"></div>
+            <div id="def">{{subtext}}</div>
+{{IMG}}
+            <div id="lab">{{list_label}}</div>
+{{ITEMS}}
+          </div>
+        </div>
+<!--SCRIPT-->
+      // Opaque half screen: it slides in from the left while Resolve moves her video to the right half.
+      // join=prev / join=next: panels in a run keep the half screen up and only swap their text
+      if (D.join_prev) tl.set("#pane", { xPercent: 0 }, 0);
+      else tl.fromTo("#pane", { xPercent: -100 }, { xPercent: 0, duration: 0.55, ease: "power3.out" }, 0);
+      tl.fromTo("#k", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.35)
+        .fromTo("#h", { opacity: 0, y: A.rise }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, 0.35 + A.stagger)
+        .fromTo("#rule", { scaleX: 0 }, { scaleX: 1, duration: A.in, ease: A.ease_in }, 0.5)
+        .fromTo(["#def", "#img"], { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, D.def_at);
+      if (D.reveals.length) tl.fromTo("#lab", { opacity: 0 }, { opacity: 1, duration: A.in }, Math.max(0.6, D.reveals[0] - 0.3));
+      else tl.set("#lab", { opacity: 0 }, 0);
+      D.reveals.forEach((t, i) => {
+        tl.fromTo("#item" + i, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, t)
+          .fromTo("#item" + i + " .t", { color: D.lit }, { color: D.lit, duration: 0.01 }, t);
+        if (i > 0) tl.to("#item" + (i - 1) + " .t", { color: D.plain, duration: 0.4 }, t);
+      });
+      tl.to("#box", { opacity: 0, duration: 0.3 }, D.join_next ? D.duration - 0.32 : OUT - 0.15);
+      if (!D.join_next) tl.to("#pane", { xPercent: -100, duration: 0.45, ease: "power2.in" }, OUT);

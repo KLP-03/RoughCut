@@ -7,7 +7,7 @@ Emphasis rows, placeholders and edit-list notes become timeline markers.
 import json
 from pathlib import Path
 
-from .editlist import TYPES
+from .editlist import TYPES, options as row_options
 from .render import TEMPLATE_FOR
 from .timecode import START, sec_to_frame, tc_to_frames, tc_to_sec
 
@@ -62,6 +62,42 @@ for _ in range(10):  # add video tracks until there are enough (bounded, never l
     if not tl.AddTrack("video"):
         tl.AddTrack("video", "")
 print("Video tracks on the new timeline:", tl.GetTrackCount("video"), "(need %d)" % PLAN["tracks"])
+
+# Half-screen panels: lay a copy of the ORIGINAL timeline (nested, video only) on V2 for exactly those stretches and
+# move it right, so her face sits in the right half while the panel covers the left. Your angle edits in the original
+# timeline flow through. The graphics go on V3 and up.
+SHIFT = PLAN.get("shift") or {}
+if SHIFT.get("spans"):
+    # The slide is eased frame by frame (Resolve's scripting can't set keyframes): for the first 13 frames each frame is
+    # its own short clip moved a little further, with the same ease as the panel sliding in (power3.out); the middle is one
+    # clip at the full shift; the last 12 frames ease back (power2.in) as the panel slides out. Plays as one smooth move.
+    src_item = src.GetMediaPoolItem()
+    start0 = tl.GetStartFrame()
+    pan, f_in, f_out = float(SHIFT["pan"]), int(SHIFT.get("in", 13)), int(SHIFT.get("out", 12))
+
+    def put(off, n, x):
+        got = pool.AppendToTimeline([{"mediaPoolItem": src_item, "startFrame": off, "endFrame": off + n - 1,
+                                      "trackIndex": 2, "recordFrame": start0 + off, "mediaType": 1}])
+        if got:
+            got[0].SetProperty("Pan", round(x, 2))
+        return bool(got)
+
+    shifted = 0
+    for sp in SHIFT["spans"]:
+        a, n = sp["offset"], sp["frames"]
+        fi, fo = min(f_in, n // 3), min(f_out, n // 3)
+        ok = True
+        for k in range(fi):                       # ease in, frame by frame
+            ok &= put(a + k, 1, pan * (1 - (1 - (k + 1) / fi) ** 3))
+        if n - fi - fo > 0:                       # hold at the full shift
+            ok &= put(a + fi, n - fi - fo, pan)
+        for k in range(fo):                       # ease back out
+            ok &= put(a + n - fo + k, 1, pan * (1 - ((k + 1) / fo) ** 2))
+        if ok and src_item:
+            shifted += 1
+        else:
+            print("  could not add the full shifted copy at", sp["tc"])
+    print("Slid her video under %d of %d half-screen stretches (%s px, eased in and out, on V2)." % (shifted, len(SHIFT["spans"]), SHIFT["pan"]))
 
 folder = pool.AddSubFolder(pool.GetRootFolder(), new_name)
 if folder:
@@ -123,7 +159,25 @@ def write_script(rows: list[dict], renders_dir: Path, timeline: str, out_path: P
                             "name": label[:60], "note": (r["notes"] or r["subtext"] or r["text"])[:500], "tc": r["start"]})
     for m in extra_markers or []:
         markers.append(m)
-    plan = {"timeline": timeline, "tracks": max([c["track"] for c in clips] + [3]), "clips": clips, "markers": markers}
+    # stretches where her video moves right: every panel row, plus any row with options shift=right
+    spans = []
+    for r in rows:
+        if r["include"] and r["end"] and (r["type"] == "panel" or row_options(r).get("shift") == "right"):
+            spans.append([tc_to_frames(r["start"]) - START, tc_to_frames(r["end"]) - START, r["start"]])
+    spans.sort()
+    merged = []
+    for a, b, tc in spans:            # join stretches less than a second apart so her video doesn't bounce
+        if merged and a - merged[-1][1] <= 24:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b, tc])
+    pan = next((float(row_options(r)["shift_px"]) for r in rows if row_options(r).get("shift_px")), 150.0)
+    shift = {"pan": pan, "in": 13, "out": 12, "spans": [{"offset": a, "frames": b - a, "tc": tc} for a, b, tc in merged]}
+    if merged:
+        for c in clips:
+            c["track"] += 1
+    plan = {"timeline": timeline, "tracks": max([c["track"] for c in clips] + [3]), "clips": clips, "markers": markers,
+            "shift": shift}
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     text = SCRIPT.replace("__TIMELINE__", timeline).replace("__PATH__", str(out_path.resolve()))
