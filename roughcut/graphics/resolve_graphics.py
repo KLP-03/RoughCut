@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from .editlist import TYPES, options as row_options
-from .render import TEMPLATE_FOR
+from .render import TEMPLATE_FOR, seq_dir, seq_info
 from .timecode import START, sec_to_frame, tc_to_frames, tc_to_sec
 
 MARKER_COLOR = {"emphasis": "Purple", "placeholder": "Red", "note": "Yellow", "jumpcut": "Red"}
@@ -104,7 +104,7 @@ if folder:
     pool.SetCurrentFolder(folder)
 items = {}
 for clip in PLAN["clips"]:
-    got = pool.ImportMedia([clip["path"]])
+    got = pool.ImportMedia([{"FilePath": clip["path"], "StartIndex": clip["first"], "EndIndex": clip["last"]}])
     if not got:
         print("  could not import", clip["path"])
         continue
@@ -112,7 +112,7 @@ for clip in PLAN["clips"]:
     props = item.GetClipProperty() or {}
     key = next((k for k in props if "alpha" in k.lower()), None)
     if key:
-        item.SetClipProperty(key, "Straight")  # renders are straight alpha (proven in the Step 1 test)
+        item.SetClipProperty(key, "Straight")  # PNG sequences are straight alpha
     items[clip["id"]] = item
 
 start = tl.GetStartFrame()
@@ -138,7 +138,8 @@ print("Added %d markers. Done." % len(PLAN["markers"]))
 '''
 
 
-def write_script(rows: list[dict], renders_dir: Path, timeline: str, out_path: Path, extra_markers=None) -> Path:
+def write_script(rows: list[dict], renders_dir: Path, timeline: str, out_path: Path, extra_markers=None,
+                 shift_video: bool = False) -> Path:
     renders_dir = Path(renders_dir)
     clips, markers = [], []
     for r in rows:
@@ -147,10 +148,11 @@ def write_script(rows: list[dict], renders_dir: Path, timeline: str, out_path: P
         off = tc_to_frames(r["start"]) - START
         frames = max(1, tc_to_frames(r["end"]) - tc_to_frames(r["start"])) if r["end"] else 1
         if r["type"] in TEMPLATE_FOR:
-            path = renders_dir / f"{r['id']}_{r['type']}.mov"
-            if not path.exists():
-                raise SystemExit(f"Missing render for {r['id']}: run the render step first.")
-            clips.append({"id": r["id"], "path": str(path.resolve()), "track": TYPES[r["type"]],
+            info = seq_info(seq_dir(renders_dir.resolve(), r))
+            if not info:
+                raise SystemExit(f"Missing PNG sequence for {r['id']}: run the render step first.")
+            pat, first, last, _ = info
+            clips.append({"id": r["id"], "path": pat, "first": first, "last": last, "track": TYPES[r["type"]],
                           "offset": off, "frames": frames})
         if r["type"] in ("emphasis", "placeholder") or r["notes"]:
             kind = r["type"] if r["type"] in ("emphasis", "placeholder") else "note"
@@ -173,7 +175,14 @@ def write_script(rows: list[dict], renders_dir: Path, timeline: str, out_path: P
             merged.append([a, b, tc])
     pan = next((float(row_options(r)["shift_px"]) for r in rows if row_options(r).get("shift_px")), 150.0)
     shift = {"pan": pan, "in": 13, "out": 12, "spans": [{"offset": a, "frames": b - a, "tc": tc} for a, b, tc in merged]}
-    if merged:
+    if not shift_video:
+        # James keyframes her video by hand (slide over, down and a little larger as the panel comes in), so the
+        # script only marks each half-screen stretch for him instead of building the stepped V2 copies.
+        for a, b, tc in merged:
+            markers.append({"offset": a, "frames": b - a, "color": "Cyan", "name": "Half screen: move her video",
+                            "note": "Keyframe her video over as the panel slides in, back as it leaves.", "tc": tc})
+        shift["spans"] = []
+    elif merged:
         for c in clips:
             c["track"] += 1
     plan = {"timeline": timeline, "tracks": max([c["track"] for c in clips] + [3]), "clips": clips, "markers": markers,

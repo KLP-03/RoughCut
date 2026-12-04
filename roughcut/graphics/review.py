@@ -2,17 +2,17 @@
 import subprocess
 from pathlib import Path
 
-from .render import TEMPLATE_FOR
+from .render import TEMPLATE_FOR, seq_dir, seq_info
 from .timecode import tc_to_sec
 
 
-def review_mp4(rows: list[dict], renders_dir: Path, video: Path, out: Path, crf: int = 22) -> Path:
-    clips = [(tc_to_sec(r["start"]), Path(renders_dir) / f"{r['id']}_{r['type']}.mov")
+def review_mp4(rows: list[dict], renders_dir: Path, video: Path, out: Path, crf: int = 22, fps: str = "24000/1001") -> Path:
+    clips = [(tc_to_sec(r["start"]), seq_info(seq_dir(renders_dir, r)))
              for r in rows if r["include"] and r["type"] in TEMPLATE_FOR]
-    clips = [(t, p) for t, p in clips if p.exists()]
+    clips = [(t, s) for t, s in clips if s]
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video)]
-    for t, p in clips:
-        cmd += ["-itsoffset", f"{t:.3f}", "-i", str(p)]
+    for t, (pat, first, _, _) in clips:
+        cmd += ["-itsoffset", f"{t:.3f}", "-framerate", fps, "-start_number", str(first), "-i", pat]
     chain, last = [], "[0:v]"
     for i in range(len(clips)):
         nxt = f"[v{i}]"

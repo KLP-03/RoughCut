@@ -3,6 +3,7 @@
 Unchanged rows are skipped (a hash of the page is stored next to each render), so fixing one typo re-renders one graphic.
 """
 import hashlib
+import re
 import html
 import json
 import os
@@ -286,8 +287,29 @@ def build(row: dict, p: dict, comp_dir: Path) -> str:
     return h.hexdigest()[:16]
 
 
+def seq_dir(renders: Path, r: dict) -> Path:
+    """Folder holding one graphic's PNG sequence (RGBA frames, straight alpha)."""
+    return Path(renders) / f"{r['id']}_{r['type']}"
+
+
+def seq_info(d: Path):
+    """(printf pattern, first index, last index, count) for a PNG sequence folder, or None if it has no frames."""
+    d = Path(d)
+    if not d.is_dir():
+        return None
+    nums, pat = [], None
+    for f in d.iterdir():
+        m = re.match(r"^(.*?)(\d+)\.png$", f.name)
+        if m and not f.name.startswith("._"):
+            nums.append(int(m.group(2)))
+            pat = pat or (str(d / m.group(1)) + f"%0{len(m.group(2))}d.png")
+    if not nums:
+        return None
+    return pat, min(nums), max(nums), len(nums)
+
+
 def render_rows(rows: list[dict], p: dict, out_dir: Path, only: set | None = None, fps: str | None = None) -> list[Path]:
-    """Render every included, renderable row. Returns the clip paths in edit-list order."""
+    """Render every included, renderable row. Each graphic is a PNG sequence folder (RGBA): James's Resolve does not keep alpha from .mov. Returns the folders in edit-list order."""
     out_dir = Path(out_dir).resolve()
     comps, renders = out_dir / "comps", out_dir / "renders"
     renders.mkdir(parents=True, exist_ok=True)
@@ -295,18 +317,20 @@ def render_rows(rows: list[dict], p: dict, out_dir: Path, only: set | None = Non
     done = []
     todo = [r for r in rows if r["include"] and r["type"] in TEMPLATE_FOR and (not only or r["id"] in only)]
     for n, r in enumerate(todo, 1):
-        clip = renders / f"{r['id']}_{r['type']}.mov"
+        clip = seq_dir(renders, r)
         key = build(r, p, comps / r["id"])
         keyfile = clip.with_suffix(".key")
-        if clip.exists() and keyfile.exists() and keyfile.read_text() == key:
+        if seq_info(clip) and keyfile.exists() and keyfile.read_text() == key:
             print(f"[{n}/{len(todo)}] {r['id']} {r['type']}: unchanged, skipping")
             done.append(clip)
             continue
-        print(f"[{n}/{len(todo)}] {r['id']} {r['type']}: rendering")
-        cmd = [hyperframes_bin(), "render", "--format", "mov", "--fps", fps or p["video"]["fps"],
+        print(f"[{n}/{len(todo)}] {r['id']} {r['type']}: rendering PNG sequence")
+        if clip.exists():
+            shutil.rmtree(clip)
+        cmd = [hyperframes_bin(), "render", "--format", "png-sequence", "--fps", fps or p["video"]["fps"],
                "--quality", "delivery", "-o", str(clip)]
         res = subprocess.run(cmd, cwd=comps / r["id"], env=env, capture_output=True, text=True)
-        if res.returncode != 0 or not clip.exists():
+        if res.returncode != 0 or not seq_info(clip):
             print(res.stdout[-1500:], res.stderr[-1500:])
             raise SystemExit(f"Render failed for {r['id']}")
         keyfile.write_text(key)

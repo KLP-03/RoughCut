@@ -43,6 +43,7 @@ def main(argv=None):
     ap.add_argument("--video", help="the part's first-cut file (read only), for the review MP4 and length")
     ap.add_argument("--timeline", help="Resolve timeline name (default: the part folder's name)")
     ap.add_argument("--only", help="comma-separated row ids to render")
+    ap.add_argument("--shift-video", action="store_true", help="build the stepped V2 copies that slide her video under half screens (off: just mark them)")
     a = ap.parse_args(argv)
 
     part = Path(a.part).expanduser().resolve()
@@ -84,7 +85,8 @@ def main(argv=None):
                     extra.append({"offset": sec_to_frame(c["time"]), "frames": 1, "color": "Red", "tc": sec_to_tc(c["time"]),
                                   "name": "Jump cut (uncovered)", "note": "Switch angle, punch in, or cover with a graphic"})
             print(f"{len(extra)} uncovered jump cuts will get red markers")
-        script = write_script(rows, out / "renders", timeline, out / f"resolve_{timeline.replace(' ', '_')}.py", extra)
+        script = write_script(rows, out / "renders", timeline, out / f"resolve_{timeline.replace(' ', '_')}.py", extra,
+                              shift_video=a.shift_video)
         print("Resolve script:", script)
         print("In Resolve: Workspace > Console (Py3), then run:")
         print(f'  exec(open("{script}").read())')

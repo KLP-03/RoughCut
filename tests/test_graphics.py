@@ -130,7 +130,9 @@ class ResolveScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ren = Path(d) / "renders"
             ren.mkdir()
-            (ren / "g1_callout.mov").write_bytes(b"x")
+            (ren / "g1_callout").mkdir()
+            for i in range(1, 4):
+                (ren / "g1_callout" / f"frame_{i:06d}.png").write_bytes(b"x")
             rows = [_row(id="g1", type="callout", start="01:00:10:00", end="01:00:16:00", text="Hi"),
                     _row(id="g2", type="emphasis", start="01:00:20:00", end="01:00:22:00", text="Wow")]
             out = write_script(rows, ren, "Mod 1 Part 1", Path(d) / "r.py")
@@ -139,6 +141,8 @@ class ResolveScriptTests(unittest.TestCase):
             plan = json.loads(re.search(r'PLAN = json.loads\(r"""(.*?)"""\)', src, re.S).group(1))
             self.assertEqual(plan["clips"][0]["track"], 2)
             self.assertEqual(plan["clips"][0]["offset"], 240)
+            self.assertTrue(plan["clips"][0]["path"].endswith("frame_%06d.png"))
+            self.assertEqual((plan["clips"][0]["first"], plan["clips"][0]["last"]), (1, 3))
             self.assertEqual(plan["markers"][0]["color"], "Purple")
             self.assertIn("DuplicateTimeline", src)
 
