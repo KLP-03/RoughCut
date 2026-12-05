@@ -44,7 +44,8 @@ def check(rows: list[dict], profile: dict, duration: float | None = None) -> lis
             need = rt.get("base", 1.5) + rt.get("per_word", 0.3) * words(r)
             if e - s < need:
                 out.append(("warn", r["id"], f"on screen {e - s:.1f}s, needs about {need:.1f}s to read"))
-        vis = " ".join([r["kicker"], r["text"], r["subtext"], r["items"]])
+        items_vis = re.sub(r"\s@[\w:-]+", "", r["items"])   # "Label @icon" names are not shown on screen
+        vis = " ".join([r["kicker"], r["text"], r["subtext"], items_vis])
         if plan.get("evergreen", True) and r["type"] != "placeholder":
             for pat, what in EVERGREEN:
                 if re.search(pat, vis, re.I):
