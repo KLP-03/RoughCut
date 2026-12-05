@@ -12,15 +12,32 @@
       #row { position: absolute; left: var(--safe-x); bottom: calc(var(--safe-y) + 30px); display: flex; gap: 44px; align-items: center; }
       .chip { display: flex; align-items: center; gap: 18px; }
       .chip .t { font-family: var(--heading); font-weight: 600; font-size: 46px; color: var(--text); }
-      #row .badge { width: 108px; height: 108px; } #row .badge svg { width: 58px; height: 58px; }
+      #row .badge { width: 108px; height: 108px; }
+      .badge img.logo { width: 60px; height: 60px; object-fit: contain; filter: brightness(0) invert(1); }
+      .badge img.logo.flat { filter: grayscale(1) contrast(1.4); mix-blend-mode: screen; } #row .badge svg { width: 58px; height: 58px; }
       #row .shadow, #rk, #lt .shadow { text-shadow: 0 2px 4px rgba(0,0,0,0.75), 0 4px 22px rgba(0,0,0,0.6); }
       #rk { position: absolute; left: var(--safe-x); bottom: calc(var(--safe-y) + 162px); font-size: 26px; font-weight: 600; color: var(--accent2); }
+      #band { position: absolute; left: 0; right: 0; bottom: 0; height: 300px; opacity: 0;
+              background: linear-gradient(0deg, rgba(10,6,24,0.78) 0%, rgba(10,6,24,0.55) 55%, rgba(10,6,24,0) 100%); }
+      #ticker { position: absolute; left: 0; right: 0; bottom: calc(var(--safe-y) + 30px); height: 120px; overflow: hidden; }
+      #track { position: absolute; left: 0; top: 6px; display: flex; white-space: nowrap; }
+      .set { display: flex; gap: 70px; padding-right: 70px; }
 <!--BODY-->
         <div id="glow"></div>
 {{BODY_INNER}}
 <!--SCRIPT-->
       tl.fromTo("#glow", { opacity: 0 }, { opacity: 1, duration: A.in }, 0.05);
-      if (D.row) {
+      if (D.scroll) {
+        const set = document.getElementById("set0"), track = document.getElementById("track");
+        const sw = set.getBoundingClientRect().width || 1000;
+        const travel = D.speed * D.duration + 1920;
+        for (let k = 1; k < Math.ceil(travel / sw) + 2; k++) { const c = set.cloneNode(true); c.id = "set" + k; track.appendChild(c); }
+        const t0 = D.reveals.length ? D.reveals[0] : 0.4;
+        tl.fromTo("#band", { opacity: 0 }, { opacity: 1, duration: A.in }, 0.05)
+          .fromTo("#rk", { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: A.in }, Math.max(0.15, t0 - 0.35))
+          .fromTo("#track", { x: 1920 - D.speed * t0 }, { x: 1920 - D.speed * D.duration, duration: D.duration, ease: "none" }, 0)
+          .to(["#ticker", "#rk", "#band", "#glow"], { opacity: 0, duration: A.out, ease: A.ease_out }, OUT);
+      } else if (D.row) {
         tl.fromTo("#rk", { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: A.in }, Math.max(0.15, D.reveals[0] - 0.35));
         D.reveals.forEach((t, i) => {
           tl.fromTo("#chip" + i + " .badge", { opacity: 0, scale: 0.5 }, { opacity: 1, scale: 1, duration: 0.45, ease: "back.out(2)" }, t)

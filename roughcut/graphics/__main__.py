@@ -43,6 +43,7 @@ def main(argv=None):
     ap.add_argument("--video", help="the part's first-cut file (read only), for the review MP4 and length")
     ap.add_argument("--timeline", help="Resolve timeline name (default: the part folder's name)")
     ap.add_argument("--only", help="comma-separated row ids to render")
+    ap.add_argument("--mov", action="store_true", help="render ProRes .mov files (old format) instead of PNG sequences")
     ap.add_argument("--shift-video", action="store_true", help="build the stepped V2 copies that slide her video under half screens (off: just mark them)")
     a = ap.parse_args(argv)
 
@@ -73,7 +74,7 @@ def main(argv=None):
         if a.command == "check":
             return
         only = set(a.only.split(",")) if a.only else None
-        render_rows(rows, p, out, only)
+        render_rows(rows, p, out, only, mov=a.mov)
     if a.command in ("resolve", "all"):
         extra = []
         jc = out / "jumpcuts.json"

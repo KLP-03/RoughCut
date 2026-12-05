@@ -30,11 +30,30 @@ ICONS = HERE / "icons" / "outline"     # Tabler icons (MIT), outline style
 
 def icon_svg(name: str) -> str:
     """Inline SVG for an icon name (e.g. "map-pin"); empty if the name is unknown."""
-    f = ICONS / f"{(name or '').strip()}.svg"
+    name = (name or "").strip()
+    f = (HERE / "icons" / "shapes" / f"{name[6:]}.svg") if name.startswith("shape:") else ICONS / f"{name}.svg"
     if not name or not f.exists():
         return ""
     svg = f.read_text()
     return svg[svg.index("<svg"):].replace("\n", " ")
+
+
+def logo_file(opts: dict, icon: str):
+    """Approved logo file for an icon name (options logos=FOLDER, file named after the symbol), or None."""
+    if not opts.get("logos"):
+        return None
+    d, stem = Path(opts["logos"]).expanduser(), (icon[6:] if icon.startswith("shape:") else icon)
+    return next((d / f"{stem}{e}" for e in (".svg", ".png", ".jpg", ".jpeg") if (d / f"{stem}{e}").exists()), None)
+
+
+def badge_inner(opts: dict, icon: str, i: int, extra: list) -> tuple[str, bool]:
+    """Inside of an icon badge: the approved logo as a one-colour white mark if there is one, else the icon."""
+    logo = logo_file(opts, icon)
+    if not logo:
+        return icon_svg(icon), False
+    extra.append((logo, f"logo_{i}{logo.suffix}"))
+    flat = "flat" if logo.suffix.lower() in (".jpg", ".jpeg") else ""
+    return f'<img class="logo {flat}" src="assets/logo_{i}{logo.suffix}">', True
 
 
 def split_item(s: str):
@@ -154,6 +173,14 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
                     f'<span class="n">{i + start_n:02d}</span>' if nums_on else '<span class="dot"></span>')
             rows_html.append(f'            <div class="item" id="item{i}">{lead}<span class="t">{lab_html}{_esc(txt)}{sub_html}</span></div>')
         local["ITEMS"] = "\n".join(rows_html)
+        if opts.get("style") == "cluster":
+            # Symbols only (Mod 5 intro idea) in the house style: title on the dark pane, then a grid of ringed badges
+            # that pop in on their words.
+            glyphs = []
+            for i, s in enumerate(items):
+                inner, is_logo = badge_inner(opts, split_item(s)[3], i, extra)
+                glyphs.append(f'              <div class="glyph{" logo" if is_logo else ""}" id="item{i}">{inner}</div>')
+            local["ITEMS"] = '            <div id="glyphs">\n' + "\n".join(glyphs) + "\n            </div>"
         img = opts.get("image", "")
         local["IMG"] = ""
         if img:
@@ -161,7 +188,8 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
             if ip.exists():
                 extra.append((ip, "panel_image" + ip.suffix))
                 local["IMG"] = f'            <img id="img" src="assets/panel_image{ip.suffix}">'
-        local.update({"panel_w": int(opts.get("width", 940)), "title_size": 54 if len(row["text"]) < 28 else 44,
+        local.update({"pane_class": "cluster" if opts.get("style") == "cluster" else "",
+                      "panel_w": int(opts.get("width", 940)), "title_size": 54 if len(row["text"]) < 28 else 44,
                       "item_size": 30 if len(items) <= 5 else 26, "list_label": _esc(opts.get("label", ""))})
     if kind == "lower_icon":
         # One item: icon badge + kicker + text + subtext (icon from options icon=NAME).
@@ -170,10 +198,18 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
             chips = []
             for i, s in enumerate(items):
                 _, txt, _, ic = split_item(s)
-                chips.append(f'          <div class="chip" id="chip{i}"><div class="badge">{icon_svg(ic)}</div><div class="t shadow">{_esc(txt)}</div></div>')
+                inner, _ = badge_inner(opts, ic, i, extra)
+                label = "" if opts.get("labels") == "off" else f'<div class="t shadow">{_esc(txt)}</div>'
+                chips.append(f'          <div class="chip" id="chip{i}"><div class="badge">{inner}</div>{label}</div>')
             rk = " · ".join(x for x in (_esc(row["kicker"]), _esc(row["text"])) if x)
-            local["BODY_INNER"] = (f'        <div id="rk" class="kicker shadow">{rk}</div>\n'
-                                   f'        <div id="row">\n' + "\n".join(chips) + "\n        </div>")
+            if opts.get("scroll"):
+                # Banner: the badges scroll right to left along the bottom on a loop, entering on her first word.
+                local["BODY_INNER"] = (f'        <div id="band"></div>\n        <div id="rk" class="kicker shadow">{rk}</div>\n'
+                                       f'        <div id="ticker"><div id="track"><div class="set" id="set0">\n' + "\n".join(chips)
+                                       + "\n        </div></div></div>")
+            else:
+                local["BODY_INNER"] = (f'        <div id="rk" class="kicker shadow">{rk}</div>\n'
+                                       f'        <div id="row">\n' + "\n".join(chips) + "\n        </div>")
         else:
             local["BODY_INNER"] = (f'        <div id="lt"><div class="badge">{icon_svg(opts.get("icon", ""))}</div><div id="txt">'
                                    f'<div id="k" class="kicker shadow">{_esc(row["kicker"])}</div>'
@@ -249,7 +285,8 @@ def page_for(row: dict, p: dict) -> tuple[str, list[Path]]:
             "focus": focus, "focus_at": reveals[n] if focus is not None and len(reveals) > n else None,
             "def_at": (def_at if kind == "panel" else reveals[n + 1] if focus is not None and len(reveals) > n + 1 else None),
             "row": kind == "lower_icon" and n > 1,
-            "join_prev": "prev" in opts.get("join", ""), "join_next": "next" in opts.get("join", ""), "window": int(opts.get("window", 0) or 0), **snake}
+            "join_prev": "prev" in opts.get("join", ""), "join_next": "next" in opts.get("join", ""), "window": int(opts.get("window", 0) or 0), "cluster": opts.get("style") == "cluster",
+            "scroll": bool(opts.get("scroll")), "speed": float(opts.get("speed", 170) or 170), **snake}
     page = _fill((TEMPLATES / "_base.html").read_text(), {
         **values, "CSS": css, "BODY": body, "SCRIPT": script, "DATA": json.dumps(data), "ANIM": json.dumps(anim)})
     return page, extra
@@ -308,7 +345,8 @@ def seq_info(d: Path):
     return pat, min(nums), max(nums), len(nums)
 
 
-def render_rows(rows: list[dict], p: dict, out_dir: Path, only: set | None = None, fps: str | None = None) -> list[Path]:
+def render_rows(rows: list[dict], p: dict, out_dir: Path, only: set | None = None, fps: str | None = None,
+                mov: bool = False) -> list[Path]:
     """Render every included, renderable row. Each graphic is a PNG sequence folder (RGBA): James's Resolve does not keep alpha from .mov. Returns the folders in edit-list order."""
     out_dir = Path(out_dir).resolve()
     comps, renders = out_dir / "comps", out_dir / "renders"
@@ -317,20 +355,21 @@ def render_rows(rows: list[dict], p: dict, out_dir: Path, only: set | None = Non
     done = []
     todo = [r for r in rows if r["include"] and r["type"] in TEMPLATE_FOR and (not only or r["id"] in only)]
     for n, r in enumerate(todo, 1):
-        clip = seq_dir(renders, r)
+        clip = renders / f"{r['id']}_{r['type']}.mov" if mov else seq_dir(renders, r)
         key = build(r, p, comps / r["id"])
-        keyfile = clip.with_suffix(".key")
-        if seq_info(clip) and keyfile.exists() and keyfile.read_text() == key:
+        keyfile = clip.with_suffix(".key") if not mov else clip.with_suffix(".movkey")
+        have = clip.exists() if mov else seq_info(clip)
+        if have and keyfile.exists() and keyfile.read_text() == key:
             print(f"[{n}/{len(todo)}] {r['id']} {r['type']}: unchanged, skipping")
             done.append(clip)
             continue
-        print(f"[{n}/{len(todo)}] {r['id']} {r['type']}: rendering PNG sequence")
-        if clip.exists():
+        print(f"[{n}/{len(todo)}] {r['id']} {r['type']}: rendering {'mov' if mov else 'PNG sequence'}")
+        if clip.exists() and not mov:
             shutil.rmtree(clip)
-        cmd = [hyperframes_bin(), "render", "--format", "png-sequence", "--fps", fps or p["video"]["fps"],
+        cmd = [hyperframes_bin(), "render", "--format", "mov" if mov else "png-sequence", "--fps", fps or p["video"]["fps"],
                "--quality", "delivery", "-o", str(clip)]
         res = subprocess.run(cmd, cwd=comps / r["id"], env=env, capture_output=True, text=True)
-        if res.returncode != 0 or not seq_info(clip):
+        if res.returncode != 0 or not (clip.exists() if mov else seq_info(clip)):
             print(res.stdout[-1500:], res.stderr[-1500:])
             raise SystemExit(f"Render failed for {r['id']}")
         keyfile.write_text(key)

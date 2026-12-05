@@ -16,9 +16,16 @@
       .item .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; transform: translateY(-4px); }
       .item .t { font-family: var(--heading); font-size: {{item_size}}px; line-height: 1.22; color: var(--text); }
       .item .sub { display: block; margin-top: 3px; font-family: var(--body); font-size: 19px; line-height: 1.35; color: #c9c2e3; }
+      #pane.cluster #def, #pane.cluster #lab { display: none; }
+      #glyphs { display: grid; grid-template-columns: repeat(4, 150px); gap: 34px 30px; margin-top: 44px; }
+      .glyph { width: 150px; height: 150px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+               background: #170e3a; box-shadow: inset 0 0 0 3px #D946EF; color: #fff; }
+      .glyph svg { width: 82px; height: 82px; }
+      .glyph img.logo { width: 86px; height: 86px; object-fit: contain; filter: brightness(0) invert(1); }
+      .glyph img.logo.flat { filter: grayscale(1) contrast(1.4); mix-blend-mode: screen; }
       .item .ic { width: 34px; height: 34px; flex: none; color: var(--accent); transform: translateY(6px); }
 <!--BODY-->
-        <div id="pane">
+        <div id="pane" class="{{pane_class}}">
           <div id="box">
             <div id="k" class="kicker">{{kicker}}</div>
             <div id="h">{{text}}</div>
@@ -40,7 +47,10 @@
         .fromTo(["#def", "#img"], { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, D.def_at);
       if (D.reveals.length) tl.fromTo("#lab", { opacity: 0 }, { opacity: 1, duration: A.in }, Math.max(0.6, D.reveals[0] - 0.3));
       else tl.set("#lab", { opacity: 0 }, 0);
-      D.reveals.forEach((t, i) => {
+      if (D.cluster) D.reveals.forEach((t, i) => {
+        tl.fromTo("#item" + i, { opacity: 0, scale: 0.4 }, { opacity: 1, scale: 1, duration: 0.5, ease: "back.out(2.2)" }, t);
+      });
+      else D.reveals.forEach((t, i) => {
         tl.fromTo("#item" + i, { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: A.in, ease: A.ease_in }, t)
           .fromTo("#item" + i + " .t", { color: D.lit }, { color: D.lit, duration: 0.01 }, t);
         if (i > 0) tl.to("#item" + (i - 1) + " .t", { color: D.plain, duration: 0.4 }, t);
