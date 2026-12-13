@@ -16,7 +16,7 @@ dependencies = ["faster-whisper>=1.0", "anthropic>=2.8", "opencv-python-headless
 roughcut = "roughcut.cli:main"
 
 [tool.setuptools]
-packages = ["roughcut", "roughcut.graphics", "roughcut.series"]
+packages = ["roughcut", "roughcut.graphics", "roughcut.series", "roughcut.clean"]
 
 [tool.setuptools.package-data]
 "roughcut.graphics" = ["templates/*.html"]

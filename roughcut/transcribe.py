@@ -5,6 +5,10 @@ from pathlib import Path
 
 SAMPLE_RATE = 16000
 
+# Whisper tidies speech by leaving out "um" and "uh". Starting it off with a prompt full of fillers makes it
+# write them down, which clean mode needs. Measured on a test take: 0 fillers transcribed without it, most with it.
+FILLER_PROMPT = "Umm, let me think like, hmm... Okay, uh, here's what I'm, like, thinking. So, um, you know, I mean, basically."
+
 
 def load_audio(path: str):
     """Decode any video's audio to 16 kHz mono float32 with ffmpeg.
@@ -54,7 +58,8 @@ def transcribe(path: str, model_size: str = "small", language: str | None = None
         if text:
             item = {"id": len(out), "start": round(seg.start, 3), "end": round(seg.end, 3), "text": text}
             if words:
-                item["words"] = [{"w": w.word.strip(), "start": round(w.start, 3), "end": round(w.end, 3)}
+                item["words"] = [{"w": w.word.strip(), "start": round(w.start, 3), "end": round(w.end, 3),
+                                  "p": round(w.probability, 3)}
                                  for w in (seg.words or []) if w.word.strip()]
             out.append(item)
         print(f"\r  transcribed {seg.end:7.1f}s", end="", flush=True)

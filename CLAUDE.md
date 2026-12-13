@@ -9,6 +9,9 @@ Those live in the workspace on the T7: `/Volumes/T7 Shield/KLP Workspace` (see i
 
 ## Branches and tests
 - Graphics mode is built on the `graphics-mode` branch. Don't commit to `main` directly.
+- Clean mode (`roughcut/clean`, `python -m roughcut.clean`) is built on the `clean-mode` branch, off `series-mode`.
+  It is scored on James's own test take: `KLP Workspace/Projects/RoughCut Tests/<take>/answer_key.json`
+  (run with `--key`). Rules changes should keep that scorecard and `tests/test_clean.py` passing.
 - Keep the existing suite passing: `python -m unittest discover -s tests`
 - New graphics code gets its own tests in `tests/test_graphics.py`. Don't edit existing tests to make them pass.
 - James runs git himself from his Mac Terminal. Claude's shell on his Mac is a Linux VM that can't delete files,
