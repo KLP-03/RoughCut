@@ -87,6 +87,91 @@ class SongTests(unittest.TestCase):
         self.assertLessEqual(max(counts) - min(counts), 1)
 
 
+class DropAndHitTests(unittest.TestCase):
+    def song(self):
+        beats = [round(0.5 * i, 3) for i in range(120)]
+        quiet, loud = [0.05] * 10, [0.5] * 50                   # the drop at 10 seconds
+        song = fake_song(beats, quiet + loud)
+        song["hits"] = [(b, 1.0 if i % 2 == 0 else 0.6) for i, b in enumerate(beats)] + \
+                       [(round(b + 0.25, 3), 0.9) for b in beats]          # off-beat snares too
+        song["hits"].sort()
+        return song
+
+    def test_first_drop_and_lead_in(self):
+        song = self.song()
+        self.assertEqual(recap.first_drop(song), 10.0)
+        s0, drop = recap.plan_section(song, 20)
+        self.assertEqual(drop, 10.0)
+        self.assertAlmostEqual(drop - s0, recap.LEAD_BEATS * 0.5)
+        self.assertEqual(recap.plan_section(song, 20, start=30.2), (30.0, 30.0))
+        flat = fake_song(song["beats"], [0.3] * 60)
+        self.assertIsNone(recap.first_drop(flat))
+        self.assertEqual(recap.plan_section(flat, 20)[0], recap.plan_section(flat, 20)[1])  # no drop: no lead-in
+
+    def test_hit_cuts(self):
+        song = self.song()
+        cuts = recap.hit_cuts(song, 10.0, 30.0)
+        hits = {h for h, _ in song["hits"]}
+        self.assertTrue(all(c in hits for c in cuts))                         # every cut on a hit
+        lens = np.diff([10.0] + cuts + [30.0])
+        self.assertTrue(all(recap.MIN_SHOT - 1e-6 <= x <= recap.MAX_SHOT + 1e-6 for x in lens[:-1]))
+        self.assertAlmostEqual(float(lens.mean()), recap.TARGET_SHOT, delta=0.2)
+
+    def test_motion_ignores_camera_shake(self):
+        from roughcut import stills
+
+        a = np.zeros((100, 60), np.uint8)
+        a[::4] = 120
+        person = a.copy()
+        person[30:60, 20:40] = 255                                            # only the subject changed
+        shake = np.roll(a, 1, axis=0)                                         # the whole frame moved
+        box = [0.3, 0.2, 0.3, 0.15]
+        self.assertGreater(stills.subject_motion(a, person, box), 10)
+        self.assertLess(stills.subject_motion(a, shake, box), 5)
+        self.assertEqual(stills.subject_motion(None, a, box), 0.0)
+
+    def test_action_wins_when_equally_sharp(self):
+        rows = [{"t": t, "score": 5.0, "move": 20.0 if t >= 6 else 0.0} for t in np.arange(0, 10, 0.5)]
+        start, _ = recap.best_window(rows, 10.0, 1.0)
+        self.assertGreaterEqual(start, 5.5)
+
+
+class RollCallTests(unittest.TestCase):
+    def test_roll_call(self):
+        clips = [clip(f"C{i:02d}", person=f"comic{i}", energy=1 + i % 5) for i in range(20)] + \
+                [clip("C99", kind="crowd", person="table")]
+        flash = recap.roll_call(clips, 10.0, 11.0)
+        fits = int(round(1.0 * recap.FPS)) // recap.FLASH_FRAMES
+        self.assertEqual(len(flash), fits)
+        self.assertEqual(len({s["person"] for s in flash}), fits)              # one face per comic
+        self.assertEqual([s["clip"] for s in flash], sorted(s["clip"] for s in flash))   # in show order
+        self.assertEqual((flash[0]["song_start"], flash[-1]["song_end"]), (10.0, 11.0))
+        self.assertNotIn("C99", [s["clip"] for s in flash])
+        self.assertEqual(recap.roll_call([clip("x", kind="crowd")], 0, 1), [])
+
+    def test_build_edit_structure(self):
+        beats = [round(0.5 * i, 3) for i in range(120)]
+        song = fake_song(beats, [0.05] * 10 + [0.5] * 50)
+        song["hits"] = [(b, 1.0) for b in beats] + [(round(b + 0.25, 3), 0.8) for b in beats]
+        song["hits"].sort()
+        clips = ([clip("R1", kind="room", person=""), clip("R2", kind="room", person="")]
+                 + [clip(f"S{i:02d}", person=f"comic{i % 8}", energy=2 + i % 3) for i in range(30)]
+                 + [clip(f"K{i}", kind="crowd", person=f"table{i}") for i in range(6)])
+        s0, drop = recap.plan_section(song, 20)
+        shots = recap.build_edit(clips, song, s0, drop, 20)
+        self.assertEqual([s["kind"] for s in shots[:2]], ["room", "room"])
+        flash = [s for s in shots if s["kind"] == "roll call"]
+        self.assertTrue(flash)
+        self.assertAlmostEqual(flash[-1]["song_end"], drop)                    # the roll call lands on the drop
+        self.assertEqual(shots[-1]["kind"], "crowd")
+        self.assertEqual([s["song_end"] for s in shots[:-1]], [s["song_start"] for s in shots[1:]])  # gapless
+        self.assertAlmostEqual(shots[-1]["song_end"], s0 + 20)
+        plain = recap.build_edit(clips, song, s0, drop, 20, flash=False)
+        self.assertFalse([s for s in plain if s["kind"] == "roll call"])
+        grid = recap.build_edit(clips, song, s0, drop, 20, cut="2beats")
+        self.assertTrue(all(abs(s["duration"] - 1.0) < 1e-6 for s in grid[1:-1]))
+
+
 class ClipTests(unittest.TestCase):
     def test_best_window(self):
         rows = [{"t": t, "score": 9.0 if 4 <= t <= 6 else 2.0} for t in np.arange(0, 10, 0.5)]
@@ -109,7 +194,8 @@ class ClipTests(unittest.TestCase):
 
     def test_slot_kinds(self):
         self.assertEqual(recap.slot_kinds(9, True, True),
-                         ["room", "stage", "stage", "stage", "crowd", "stage", "stage", "stage", "stage"])
+                         ["room", "stage", "stage", "stage", "crowd", "stage", "stage", "stage", "crowd"])  # ends on a laugh
+        self.assertEqual(recap.slot_kinds(4, True, True, rooms=2)[:2], ["room", "room"])
         self.assertEqual(set(recap.slot_kinds(5, False, False)), {"stage"})
 
 
@@ -124,13 +210,20 @@ class SequenceTests(unittest.TestCase):
         shots = recap.sequence(clips, self.slots(12))
         self.assertEqual(len(shots), 12)
         self.assertEqual(shots[0]["kind"], "room")
-        self.assertEqual(shots[-1]["kind"], "stage")
+        self.assertEqual(shots[-1]["kind"], "crowd")                        # the crowd laughing closes it
         self.assertNotIn("bad", [s["clip"] for s in shots])
         self.assertEqual(len({s["clip"] for s in shots}), 12)               # each clip once
         people = [s["person"] for s in shots]
         self.assertTrue(all(a != b or not a for a, b in zip(people, people[1:])))
         self.assertIn("crowd", [s["kind"] for s in shots])
         self.assertEqual([s["song_end"] for s in shots[:-1]], [s["song_start"] for s in shots[1:]])
+
+    def test_people_come_back_but_not_too_soon(self):
+        clips = [clip(f"a{i}", person="host", energy=5) for i in range(4)] + [clip(f"b{i}", person=f"c{i}") for i in range(8)]
+        shots = recap.sequence(clips, self.slots(12), ["stage"] * 12)
+        where = [i for i, s in enumerate(shots) if s["person"] == "host"]
+        self.assertGreater(len(where), 1)                                    # a favorite returns...
+        self.assertTrue(all(b - a >= recap.REPEAT_GAP for a, b in zip(where, where[1:])))   # ...but not too soon
 
     def test_fewer_clips_than_shots_reuses_other_moments(self):
         clips = [clip("a", duration=12), clip("b", duration=12)]
@@ -228,6 +321,7 @@ class CliTests(unittest.TestCase):
             args = run.call_args[0]
             self.assertEqual(args[2], Path(d) / "Clips_recap")
             self.assertEqual((args[3], args[4]), (23.0, 65.0))
+            self.assertEqual((run.call_args[1]["section"], run.call_args[1]["flash"]), ("drop", True))
 
 
 if __name__ == "__main__":

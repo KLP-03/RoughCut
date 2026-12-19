@@ -263,26 +263,61 @@ def find_videos(inputs, max_minutes: float) -> list[str]:
     return keep
 
 
+def subject_motion(prev, cur, box) -> float:
+    """How much the person moved between two sampled frames: the change inside the area around them minus the
+    change in the rest of the frame, so a handheld wobble or a pan (everything moves) doesn't count as action."""
+    import cv2
+
+    if prev is None or prev.shape != cur.shape:
+        return 0.0
+    diff = cv2.absdiff(prev, cur)
+    h, w = diff.shape
+    if box:
+        bx, by, bw, bh = box
+        x0, y0, x1, y1 = body_box((bx * w, by * h, bw * w, bh * h), w, h)
+    else:
+        x0, y0, x1, y1 = w // 4, h // 6, 3 * w // 4, 5 * h // 6
+    inside = diff[y0:y1, x0:x1]
+    if inside.size == 0:
+        return 0.0
+    total = float(diff.sum())
+    outside_n = diff.size - inside.size
+    outside = (total - float(inside.sum())) / outside_n if outside_n else 0.0
+    return round(max(float(inside.mean()) - outside, 0.0), 2)
+
+
 def scan(video: str, cube: str | None, every: float = 1.0) -> list[dict]:
     """Score a frame about every `every` seconds through a clip. Uses the camera's keyframes when they come at
-    least that often (fast), otherwise decodes the clip at that rate."""
+    least that often (fast), otherwise decodes the clip at that rate. Each row also says how much the person moved
+    since the previous row ("move")."""
+    import cv2
+
     d = duration(video)
     keys = keyframe_times(video)
     rows = []
+    prev = [None]
+
+    def add(f, t):
+        r = dict(score_frame(f), t=round(t, 3))
+        small = cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        r["move"] = subject_motion(prev[0], small, r.get("box"))
+        prev[0] = small
+        rows.append(r)
+
     keys = [t for t in keys if t >= 0]  # ffmpeg drops frames timed before the start (a trimmed copy has them)
     if keys and len(keys) >= max(2, 0.8 * d / every):
         last = -1e9
         for t, f in zip(keys, stream_frames(video, SAMPLE_LONG, cube, keyframes=True)):
             if t - last >= every * 0.95:
-                rows.append(dict(score_frame(f), t=round(t, 3)))
+                add(f, t)
                 last = t
     else:
         for i, f in enumerate(stream_frames(video, SAMPLE_LONG, cube, fps=1 / every)):
-            rows.append(dict(score_frame(f), t=round(i * every, 3)))
+            add(f, i * every)
     return rows
 
 
-SCAN_VERSION = 1   # bump when scoring changes, so old caches are ignored
+SCAN_VERSION = 2   # bump when scoring changes, so old caches are ignored
 
 
 def cached_scan(video: str, cube: str | None, every: float, cache_dir: Path, exposure: float = 1.0) -> list[dict]:

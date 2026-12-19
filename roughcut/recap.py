@@ -3,15 +3,18 @@
     roughcut recap CLIPS_FOLDER --song SONG [--length 23] [--end-card CARD] [--cut auto|beat|2beats|bar] [-o OUT]
 
 What it does, in order:
-1. Finds the beats and bars in the song, then picks the strongest stretch of it for the recap (or the one you name
-   with --start), starting on the first beat of a bar. The music runs on under the end card and fades out.
+1. Finds the beats, the drum hits and the song's first drop. The recap starts a bar or so before the drop (or where
+   you say with --start); --section loudest uses the loudest stretch instead. The music runs on under the end card
+   and fades out.
 2. Scores every clip the way the stills finder does (sharp faces, open eyes, exposure), about two frames a second,
    and converts Sony S-Log3 to normal color. Clips longer than --max-minutes (5) are skipped as full recordings.
 3. Claude looks at one frame from each clip and labels it: who is in it (so one comic doesn't take over), whether it
    is the stage, the crowd or the room, and how much energy it has. Without Claude every clip is a plain shot.
-4. Lays shots on the beat grid: an opening shot of the room if there is one, then comics with a crowd reaction every
-   few shots, never the same person twice in a row, each clip used once, and the strongest stage shot last. Each shot
-   uses the best-scoring stretch of its clip.
+4. Builds the edit the way an editor would: the room during the lead-in, a quick roll call of the comics (a couple
+   of frames each) rising into the drop, then shots cut on the drum hits with lengths that vary around 0.8 seconds,
+   comics with a crowd reaction every few shots, favorites allowed back but never within a few shots, each clip used
+   once, and the biggest crowd laugh last. Each shot uses the stretch of its clip with the most action that stays
+   sharp.
 5. Renders a vertical preview (no dialogue, just the song) with the end card, and writes recap.json and README.md.
 
 The source footage is only read.
@@ -28,7 +31,14 @@ from . import stills
 
 OUT_W, OUT_H = 1080, 1920
 FPS = 24000 / 1001
-SHOT_SECONDS = 1.1          # target shot length for --cut auto; the nearest whole number of beats is used
+SHOT_SECONDS = 1.1          # target shot length for the fixed --cut modes; the nearest whole number of beats is used
+TARGET_SHOT = 0.8           # --cut auto: shots average about this long, cut on the drum hits
+MIN_SHOT, MAX_SHOT = 0.3, 2.0
+LEAD_BEATS = 5              # beats of lead-in before the drop: room shots, then the roll call
+FLASH_BEATS = 2             # the roll call's length, ending on the drop
+FLASH_FRAMES = 2            # frames per face in the roll call
+REPEAT_GAP = 4              # the same person can come back, but not within this many shots
+MOVE_WEIGHT = 0.5           # how much a shot gains for the person moving (gestures, dancing), on a log scale
 EDGE = 0.3                  # seconds skipped at the start and end of every clip (camera start/stop wobble)
 CROWD_EVERY = 3             # a crowd reaction after every few stage shots, when there are crowd clips
 
@@ -55,8 +65,12 @@ def analyze(y: np.ndarray, sr: int = 22050) -> dict:
     rms = librosa.feature.rms(y=y, hop_length=hop)[0]
     times = librosa.frames_to_time(np.arange(len(rms)), sr=sr, hop_length=hop)
     strength = onset[np.clip(beat_frames, 0, len(onset) - 1)] if len(beat_frames) else np.array([])
+    peaks = librosa.onset.onset_detect(onset_envelope=onset, sr=sr, hop_length=hop)
+    hit_t = librosa.frames_to_time(peaks, sr=sr, hop_length=hop)
+    ref = float(np.percentile(onset[peaks], 95)) if len(peaks) else 1.0
+    hits = [(round(float(t), 4), round(float(min(onset[p] / (ref or 1.0), 1.5)), 3)) for t, p in zip(hit_t, peaks)]
     return {"tempo": float(np.atleast_1d(tempo)[0]), "beats": [round(float(b), 4) for b in beats],
-            "downbeat_phase": downbeat_phase(strength), "rms_times": times, "rms": rms,
+            "downbeat_phase": downbeat_phase(strength), "rms_times": times, "rms": rms, "hits": hits,
             "duration": len(y) / sr}
 
 
@@ -98,6 +112,60 @@ def choose_section(song: dict, length: float, start: float | None = None) -> flo
         if score > best_score:
             best, best_score = b, score
     return best
+
+
+def first_drop(song: dict) -> float | None:
+    """The first big lift in the song: the first beat where the next couple of beats are much louder than the bar
+    before and loud for the song. Intros, skits and count-ins come before it. None if the song never lifts."""
+    beats = song["beats"]
+    if len(beats) < 8:
+        return None
+    beat_len = float(np.median(np.diff(beats)))
+    loud = float(np.percentile(song["rms"], 90)) or 1.0
+    for b in beats[4:]:
+        after = loudness(song, b, b + 2 * beat_len)
+        before = loudness(song, b - 4 * beat_len, b)
+        if after >= 0.6 * loud and after >= 1.8 * max(before, 1e-6):
+            return b
+    return None
+
+
+def plan_section(song: dict, length: float, start: float | None = None, mode: str = "drop") -> tuple[float, float]:
+    """Where the recap starts in the song and where its first drop lands, as (start, drop). With --start the drop is
+    the start. In drop mode the recap opens LEAD_BEATS before the song's first drop, so the opening shots and the
+    roll call build into it; if the song has no clear drop, or in loudest mode, it uses the loudest stretch."""
+    if start is not None:
+        s0 = choose_section(song, length, start)
+        return s0, s0
+    beat_len = float(np.median(np.diff(song["beats"]))) if len(song["beats"]) > 1 else 0.5
+    if mode == "drop":
+        d = first_drop(song)
+        if d is not None and d + length <= song["duration"]:
+            lead = [b for b in song["beats"] if b < d][-LEAD_BEATS:]
+            s0 = lead[0] if len(lead) == LEAD_BEATS else max(d - LEAD_BEATS * beat_len, 0.0)
+            return round(s0, 4), d
+    s0 = choose_section(song, length)
+    return s0, s0
+
+
+def hit_cuts(song: dict, start: float, end: float, target: float = TARGET_SHOT) -> list[float]:
+    """Cut points between start and end, each on a drum hit: from each cut, the next one is the hit that best balances
+    how hard it hits against how close the shot comes to the target length. On-beat hits get a small bonus, so the
+    edit locks to the groove but still catches the off-beat snares and hi-hats. Shot lengths vary naturally."""
+    beats = np.asarray(song["beats"])
+    hits = [(t, w) for t, w in song["hits"] if start < t < end]
+    cuts, t = [], start
+    while True:
+        cands = [(h, w) for h, w in hits if t + MIN_SHOT <= h <= t + MAX_SHOT and h <= end - MIN_SHOT]
+        if not cands:
+            break
+        def value(c):
+            h, w = c
+            on_beat = len(beats) and float(np.min(np.abs(beats - h))) < 0.04
+            return w + (0.25 if on_beat else 0.0) - 1.1 * abs((h - t) - target) / target
+        t = max(cands, key=value)[0]
+        cuts.append(round(t, 4))
+    return cuts
 
 
 def beats_per_shot(beat_len: float, cut: str) -> int:
@@ -142,10 +210,13 @@ def best_window(rows: list[dict], clip_len: float, need: float, avoid=()) -> tup
     for start in np.arange(lo, hi + 1e-6, 0.25):
         if any(start < b + 0.5 and start + need > a - 0.5 for a, b in avoid):
             continue
-        inside = [r["score"] for r in pts if start - 0.25 <= r["t"] <= start + need + 0.25]
-        if not inside:
+        near = [r for r in pts if start - 0.25 <= r["t"] <= start + need + 0.25]
+        if not near:
             continue
-        s = float(np.mean(inside)) - 0.3 * float(np.std(inside))   # steady beats one great frame and a smear
+        inside = [r["score"] for r in near]
+        move = float(np.mean([r.get("move", 0.0) for r in near]))
+        # sharp and steady first, then action: someone gesturing or dancing beats someone standing at the mic
+        s = float(np.mean(inside)) - 0.3 * float(np.std(inside)) + MOVE_WEIGHT * math.log1p(move)
         if best is None or s > best[1]:
             best = (round(float(start), 3), round(s, 3))
     if best is None and not avoid:
@@ -221,16 +292,16 @@ def apply_tags(clips: list[dict], tags: list[dict]) -> None:
 
 # ---- the edit ----------------------------------------------------------------------------------------------------
 
-def slot_kinds(n: int, has_room: bool, has_crowd: bool) -> list[str]:
-    """What each shot should be: the room first if there is a room shot, a crowd reaction after every few stage
-    shots, and a stage shot to finish."""
+def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1) -> list[str]:
+    """What each shot should be: the room first (`rooms` shots) if there are room shots, a crowd reaction after
+    every few stage shots, and the crowd laughing to finish (or a stage shot when there's no crowd footage)."""
     kinds = []
     run = 0
     for i in range(n):
-        if i == 0 and has_room:
+        if i < rooms and has_room:
             kinds.append("room")
         elif i == n - 1:
-            kinds.append("stage")
+            kinds.append("crowd" if has_crowd else "stage")
         elif has_crowd and run >= CROWD_EVERY:
             kinds.append("crowd")
             run = 0
@@ -240,12 +311,14 @@ def slot_kinds(n: int, has_room: bool, has_crowd: bool) -> list[str]:
     return kinds
 
 
-def sequence(clips: list[dict], slots: list[tuple[float, float]]) -> list[dict]:
-    """Choose a clip for every slot. Each clip is used once; one person never appears twice in a row and the least
-    used people come first; higher energy and better scores win; the strongest stage shot is kept for last."""
+def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[str] | None = None) -> list[dict]:
+    """Choose a clip for every slot. Each clip is used once (until clips run out); a person can come back but not
+    within REPEAT_GAP shots, and less-used people come first; more energy, action and sharpness win; the closing
+    shot is chosen first so the best one is saved for it."""
     usable = [c for c in clips if c.get("kind", "stage") != "other"] or list(clips)
     has = {k: any(c.get("kind", "stage") == k for c in usable) for k in ("room", "crowd")}
-    kinds = slot_kinds(len(slots), has["room"], has["crowd"])
+    rooms = 2 if sum(c.get("kind") == "room" for c in usable) >= 2 and len(slots) > 8 else 1
+    kinds = kinds or slot_kinds(len(slots), has["room"], has["crowd"], rooms)
     used_ranges, uses = {}, {}
 
     def value(c, need, reuse):
@@ -261,7 +334,7 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]]) -> list[dict]:
             w, penalty = c["windows"][key], 0.0
         if w is None:
             return None
-        return w, 0.6 * c.get("energy", 3) + w[1] - 1.5 * uses.get(c.get("person") or c["name"], 0) - penalty
+        return w, 0.6 * c.get("energy", 3) + w[1] - 0.8 * uses.get(c.get("person") or c["name"], 0) - penalty
 
     # the closing shot first, so the best stage moment is saved for it
     order = [len(slots) - 1] + list(range(len(slots) - 1))
@@ -269,19 +342,19 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]]) -> list[dict]:
     for idx in order:
         a, b = slots[idx]
         need = b - a
-        prev = chosen[idx - 1] if idx > 0 else None
-        nxt = chosen[idx + 1] if idx + 1 < len(slots) else None
+        near = [chosen[j] for j in range(max(0, idx - REPEAT_GAP + 1), min(len(slots), idx + REPEAT_GAP))
+                if j != idx and chosen[j]]
         best = None
-        # the kind this slot wants, then any kind; fresh clips first, then a new stretch of a used clip
-        for reuse in (False, True):
-            for want_kind in (kinds[idx], None):
-                for strict in (True, False):
+        # keep the repeat gap if at all possible; within that, fresh clips before a new stretch of a used clip, and
+        # the kind this slot wants before any kind
+        for strict in (True, False):
+            for reuse in (False, True):
+                for want_kind in (kinds[idx], None):
                     for c in usable:
                         if want_kind and c.get("kind", "stage") != want_kind:
                             continue
                         who = c.get("person") or c["name"]
-                        if strict and any(o and (o["clip"].get("person") or o["clip"]["name"]) == who
-                                          for o in (prev, nxt)):
+                        if strict and any((o["clip"].get("person") or o["clip"]["name"]) == who for o in near):
                             continue
                         v = value(c, need, reuse)
                         if v and (best is None or v[1] > best[2]):
@@ -319,6 +392,73 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]]) -> list[dict]:
         shots[0]["duration"] = round(shots[0]["song_end"] - shots[0]["song_start"], 3)
         shots[0]["out"] = round(shots[0]["in"] + shots[0]["duration"], 3)
     return shots
+
+
+def roll_call(clips: list[dict], start: float, end: float, frames: int = FLASH_FRAMES) -> list[dict]:
+    """The lineup flash: one face per comic, a couple of frames each, in show order (clip names follow the camera's
+    order), filling start to end. When there are more comics than fit, the liveliest ones make it."""
+    stage = [c for c in clips if c.get("kind", "stage") == "stage" and c.get("rows")]
+    best = {}
+    for c in stage:
+        who = c.get("person") or c["name"]
+        top = max(c["rows"], key=lambda r: r["score"])
+        v = 0.6 * c.get("energy", 3) + top["score"]
+        if who not in best or v > best[who][0]:
+            best[who] = (v, c, top["t"])
+    fits = max(1, int(round((end - start) * FPS)) // frames)
+    picks = sorted(best.values(), key=lambda x: -x[0])[:fits]
+    picks.sort(key=lambda x: x[1]["name"])
+    if not picks:
+        return []
+    step = (end - start) / len(picks)
+    out = []
+    for i, (_, c, t) in enumerate(picks):
+        a, b = start + i * step, (end if i == len(picks) - 1 else start + (i + 1) * step)
+        t0 = max(min(t, c["duration"] - (b - a) - 0.05), 0.0)
+        out.append({"slot": -1, "song_start": round(a, 4), "song_end": round(b, 4), "duration": round(b - a, 4),
+                    "clip": c["name"], "video": c["video"], "in": round(t0, 3), "out": round(t0 + b - a, 3),
+                    "kind": "roll call", "person": c.get("person", ""), "energy": c.get("energy", 3),
+                    "note": "lineup flash", "cube": c.get("cube")})
+    return out
+
+
+def build_edit(clips: list[dict], song: dict, s0: float, drop: float, length: float, cut: str = "auto",
+               flash: bool = True) -> list[dict]:
+    """The whole edit, in song time from s0 for `length` seconds. With --cut auto and a lead-in before the drop:
+    room shots, then the roll call ending on the drop, then shots cut on the drum hits. The fixed --cut modes cut on
+    the beat grid instead."""
+    end = s0 + length
+    beats = song["beats"]
+    beat_len = float(np.median(np.diff(beats))) if len(beats) > 1 else 0.5
+    if cut != "auto":
+        slots = cut_grid(beats, s0, length, beats_per_shot(beat_len, cut))
+        return sequence(clips, slots)
+    usable = [c for c in clips if c.get("kind", "stage") != "other"] or list(clips)
+    has_room = any(c.get("kind") == "room" for c in usable)
+    has_crowd = any(c.get("kind") == "crowd" for c in usable)
+    lead_slots, lead_kinds, flash_shots = [], [], []
+    if drop - s0 >= 2 * beat_len:
+        flash_start = drop
+        if flash:
+            before = [b for b in beats if b < drop - 1e-3][-FLASH_BEATS:]
+            flash_start = before[0] if len(before) == FLASH_BEATS and before[0] > s0 + beat_len else drop
+            flash_shots = roll_call(usable, flash_start, drop) if flash_start < drop else []
+            if not flash_shots:
+                flash_start = drop
+        rooms = 2 if sum(c.get("kind") == "room" for c in usable) >= 2 and flash_start - s0 > 2.5 * beat_len else 1
+        marks = [s0] + ([min((b for b in beats if s0 < b < flash_start), key=lambda b: abs(b - (s0 + flash_start) / 2))]
+                        if rooms == 2 and any(s0 < b < flash_start for b in beats) else []) + [flash_start]
+        lead_slots = list(zip(marks, marks[1:]))
+        lead_kinds = ["room" if has_room else "stage"] * len(lead_slots)
+        main_start = drop
+    else:
+        main_start = s0
+    cuts = hit_cuts(song, main_start, end)
+    marks = [main_start] + cuts + [end]
+    main_slots = list(zip(marks, marks[1:]))
+    main_kinds = slot_kinds(len(main_slots), has_room and not lead_slots, has_crowd)
+    shots = sequence(clips, lead_slots + main_slots, lead_kinds + main_kinds)
+    return sorted(shots + flash_shots, key=lambda x: x["song_start"])
 
 
 def frame_counts(bounds: list[tuple[float, float]], origin: float, fps: float = FPS) -> list[int]:
@@ -368,8 +508,9 @@ def render(shots: list[dict], song_path: str, song_start: float, music_len: floa
 
 def write_readme(out: Path, info: dict, shots: list[dict]) -> None:
     lines = [f"# Recap: {Path(info['song']).stem}", "",
-             f"- Song section: {info['song_start']:.2f}s to {info['song_start'] + info['music_len']:.2f}s "
-             f"({info['tempo']:.0f} BPM, cutting every {info['beats_per_shot']} beat(s))",
+             f"- Song section: {info['song_start']:.2f}s to {info['song_start'] + info['music_len']:.2f}s, "
+             f"drop at {info['drop']:.2f}s ({info['tempo']:.0f} BPM, "
+             + ("cut on the drum hits)" if info["cut"] == "auto" else f"cut every {info['cut']})"),
              f"- {len(shots)} shots from {info['clips_used']} of {info['clips_total']} clips"
              + (f", then the end card ({info['end_card_len']:.1f}s)" if info.get("end_card") else ""),
              f"- Labels by {info['tagged_by']}", "", "| # | song | clip | in | length | kind | who | note |",
@@ -382,7 +523,8 @@ def write_readme(out: Path, info: dict, shots: list[dict]) -> None:
 
 def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None = None, end_card: str | None = None,
         cut: str = "auto", log: str = "auto", exposure: float = 1.0, max_minutes: float = 5.0, use_llm: bool = True,
-        model: str | None = None, workers: int | None = None, render_video: bool = True) -> dict:
+        model: str | None = None, workers: int | None = None, render_video: bool = True, section: str = "drop",
+        flash: bool = True) -> dict:
     import os
     from concurrent.futures import ThreadPoolExecutor
 
@@ -399,13 +541,12 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     print(f"Listening to {Path(song_path).name}")
     music = analyze(load_song(song_path))
     beat_len = float(np.median(np.diff(music["beats"]))) if len(music["beats"]) > 1 else 0.5
-    per_shot = beats_per_shot(beat_len, cut)
     card_len = stills.duration(end_card) if end_card else 0.0
-    s0 = choose_section(music, length + card_len, start)
-    slots = cut_grid(music["beats"], s0, length, per_shot)
-    print(f"  {music['tempo']:.0f} BPM; using {s0:.2f}s to {s0 + length:.2f}s"
-          f"{' (plus ' + format(card_len, '.1f') + 's under the end card)' if end_card else ''}; "
-          f"{len(slots)} shots, a cut every {per_shot} beat(s)")
+    s0, drop = plan_section(music, length + card_len, start, section)
+    where = f"the drop at {drop:.2f}s" if drop > s0 else f"{s0:.2f}s"
+    print(f"  {music['tempo']:.0f} BPM; using {s0:.2f}s to {s0 + length:.2f}s (from {where})"
+          f"{' plus ' + format(card_len, '.1f') + 's under the end card' if end_card else ''}; "
+          + ("cutting on the drum hits" if cut == "auto" else f"a cut every {beats_per_shot(beat_len, cut)} beat(s)"))
 
     cube_path = None
     if log != "none":
@@ -458,12 +599,15 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
             print(f"  Claude's labels unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__}); "
                   "every clip is a plain shot")
 
-    shots = sequence(clips, slots)
-    print(f"Cut {len(shots)} shots from {len({s['clip'] for s in shots})} clips")
-    info = {"song": song_path, "song_start": round(s0, 3), "music_len": round(length, 3), "tempo": music["tempo"],
-            "beats_per_shot": per_shot, "end_card": end_card, "end_card_len": round(card_len, 3),
+    shots = build_edit(clips, music, s0, drop, length, cut, flash)
+    flashes = sum(s["kind"] == "roll call" for s in shots)
+    print(f"Cut {len(shots)} shots from {len({s['clip'] for s in shots})} clips"
+          + (f" (including a {flashes}-face roll call into the drop)" if flashes else ""))
+    info = {"song": song_path, "song_start": round(s0, 3), "drop": round(drop, 3), "music_len": round(length, 3),
+            "tempo": music["tempo"], "cut": cut, "end_card": end_card, "end_card_len": round(card_len, 3),
             "clips_total": len(clips), "clips_used": len({s["clip"] for s in shots}), "tagged_by": tagged_by,
-            "beats": [b for b in music["beats"] if s0 - 1e-3 <= b <= s0 + length + card_len]}
+            "beats": [b for b in music["beats"] if s0 - 1e-3 <= b <= s0 + length + card_len],
+            "hits": [h for h in music["hits"] if s0 <= h[0] <= s0 + length]}
     result = {"info": info, "shots": shots,
               "clips": [{k: c.get(k) for k in ("name", "kind", "person", "energy", "note", "best_t")} for c in clips]}
     (out / "recap.json").write_text(json.dumps(result, indent=1, default=str))
@@ -485,7 +629,11 @@ def main(argv=None):
                     "strongest stretch, chosen for you")
     ap.add_argument("--end-card", help="a video to put at the end, with the music running under it")
     ap.add_argument("--cut", choices=["auto", "beat", "2beats", "bar"], default="auto",
-                    help="how often to cut: every beat, every 2 beats, every bar, or auto (about 1 second)")
+                    help="auto (default) cuts on the drum hits with varied shot lengths; beat, 2beats and bar cut on a "
+                         "fixed beat grid")
+    ap.add_argument("--section", choices=["drop", "loudest"], default="drop",
+                    help="drop (default): open a bar before the song's first drop; loudest: the loudest stretch")
+    ap.add_argument("--no-flash", action="store_true", help="skip the roll call of comics into the drop")
     ap.add_argument("--log", choices=["auto", "slog3", "none"], default="auto", help="color: as in roughcut stills")
     ap.add_argument("--exposure", type=float, default=1.0, help="exposure for the S-Log3 conversion")
     ap.add_argument("--max-minutes", type=float, default=5.0, help="skip clips longer than this (default 5)")
@@ -497,7 +645,8 @@ def main(argv=None):
     folder = first if first.is_dir() else first.parent
     out = Path(a.out) if a.out else folder.parent / f"{folder.name}_recap"
     run(a.inputs, a.song.strip() if not Path(a.song).exists() else a.song, out, a.length, a.start, a.end_card,
-        a.cut, a.log, a.exposure, a.max_minutes, not a.no_llm, render_video=not a.no_render)
+        a.cut, a.log, a.exposure, a.max_minutes, not a.no_llm, render_video=not a.no_render, section=a.section,
+        flash=not a.no_flash)
 
 
 def stills_time(value: str) -> float:
