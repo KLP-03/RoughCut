@@ -5,6 +5,7 @@ the same spot across most of a shot's sample frames. When a shot is unclear, it 
 framing of the most similar earlier shot (usually the same camera) instead of guessing.
 """
 import re
+import threading
 import subprocess
 from pathlib import Path
 
@@ -54,15 +55,18 @@ def grab_frame(path: str, t: float):
     return cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR) if png else None
 
 
-_CASCADES = {}
+_LOCAL = threading.local()  # OpenCV's face detectors can't be shared between threads, so each thread gets its own
 
 
 def _cascade(name):
     import cv2
 
-    if name not in _CASCADES:
-        _CASCADES[name] = cv2.CascadeClassifier(cv2.data.haarcascades + name)
-    return _CASCADES[name]
+    cache = getattr(_LOCAL, "cascades", None)
+    if cache is None:
+        cache = _LOCAL.cascades = {}
+    if name not in cache:
+        cache[name] = cv2.CascadeClassifier(cv2.data.haarcascades + name)
+    return cache[name]
 
 
 def skin_share(frame, box) -> float:

@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "James Hortman" }]
-dependencies = ["faster-whisper>=1.0", "anthropic>=2.8", "opencv-python-headless>=4.8,<5", "numpy", "pillow>=10", "tomli>=2; python_version < '3.11'"]
+dependencies = ["faster-whisper>=1.0", "anthropic>=2.8", "opencv-python-headless>=4.8,<5", "numpy", "pillow>=10.1", "tomli>=2; python_version < '3.11'"]
 
 [project.optional-dependencies]
 # Comedy mode's laugh detector (PANNS Cnn14). Without it, comedy mode falls back to a loudness check.

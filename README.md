@@ -96,6 +96,23 @@ roughcut sets_folder/ --comedy        # every video in the folder, each in its o
 
 Comedy mode defaults to 3 clips of 15 to 60 seconds with center framing. Laugh scores are cached in `laughs.json`, so `--laugh-threshold 0.3` (default 0.2) re-runs in seconds. A file that fails in a batch is reported, and the rest carry on.
 
+### Stills finder
+
+Pulls the best photos out of event b-roll, ready to post: sharp faces, open eyes, no mid-swing hands.
+
+```bash
+roughcut stills Clips/                     # 15 stills from every clip in the folder, saved to Clips_stills/
+roughcut stills Clips/ -n 10 --exposure 0.8  # 10 stills, a touch darker
+roughcut stills a.mp4 b.mp4 --no-llm       # choose by score only
+```
+
+- **Color.** Sony S-Log3 footage is spotted automatically and converted to normal color with roughcut's own LUT (`--log slog3` forces it, `--log none` keeps the color as shot, `--exposure` brightens or darkens).
+- **Scanning.** roughcut decodes only the camera's keyframes (about one every half second on most cameras), which is several times faster than reading every frame, and scores about one frame a second. Clips longer than 20 minutes are skipped as full recordings rather than b-roll (`--max-minutes`).
+- **Scoring.** A frame is judged by how sharp the face is (measured inside the face, so a sharp background can't hide a soft face), whether the eyes are open, how big the face is, exposure and blown highlights. Frames without a face can still win if they are sharp.
+- **The close look.** Around each strong moment roughcut reads every frame within a second either side and keeps the one with the sharpest face and the least movement around the person, so a hand mid-gesture doesn't smear the photo.
+- **Picking.** Claude looks at a contact sheet of the shortlist, each frame with a close-up of the face, and chooses for expression, open eyes, composition and variety. Without Claude, the best scores win, one photo per clip (`--per-clip`) and no near-duplicates.
+- **Output.** Full-resolution JPEGs (quality 95, full color detail) named by clip and time, `contact_sheet.jpg`, `stills.json` with the score and the reason for each pick, and `_work/shortlist.jpg` with every candidate. Your footage is only read.
+
 ### Building the timelines in DaVinci Resolve
 
 1. Open your project in Resolve.
@@ -110,13 +127,14 @@ Resolve creates a bin with one 1080x1920 timeline per clip, named with its numbe
 python -m unittest discover -s tests
 ```
 
-The tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and end-to-end runs. Comedy mode's tests use synthetic audio and fake laugh events, so no model is downloaded: event thresholding and merging, laugh-to-line matching, end extension and its cap, the comedy ranking, a fake PANNS model, a batch with a broken file, and a full run.
+The tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and end-to-end runs. Comedy mode's tests use synthetic audio and fake laugh events, so no model is downloaded: event thresholding and merging, laugh-to-line matching, end extension and its cap, the comedy ranking, a fake PANNS model, a batch with a broken file, and a full run. The stills finder's tests use made-up pictures and small test videos made by ffmpeg: sharp beats blurred, exposure penalties, log detection, keyframe scanning, the close look finding the sharp frame, movement, near-duplicates, Claude's pick mocked (with a top-up and a fallback), and full runs.
 
 ## Roadmap
 
 - Show only the active speaker in wide shots, instead of stacking both
 - A clean mode that removes filler words and retakes from long-form footage
 - Animated captions and title cards rendered with [Remotion](https://www.remotion.dev/)
+- Recap mode: cut event b-roll, or several angles shot to one song, to the beat of a chosen track
 - Comedy mode: learn each venue's laugh threshold from a few hand-marked sets, and split a full show recording into one set per comic
 
 ## About

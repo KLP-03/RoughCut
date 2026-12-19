@@ -16,6 +16,11 @@ Those live in the workspace on the T7: `/Volumes/T7 Shield/KLP Workspace` (see i
   Its tests (`tests/test_comedy.py`) use synthetic audio and fake laugh events only, never a model download.
   The PANNS laugh model is an optional extra (`pip install -e ".[comedy]"`); roughcut downloads its files itself
   into `~/panns_data` because panns-inference uses `wget`, which macOS doesn't have.
+- All modes now live on the `dev` branch (pushed); new work goes there until it is merged into `main`.
+- Stills finder (`roughcut stills FOLDER`, `roughcut/stills.py`): tests in `tests/test_stills.py` use synthetic
+  pictures and tiny ffmpeg-made videos only. Its shot scoring (face sharpness, open eyes, movement) is meant to be
+  shared by recap mode. Writing video files straight onto the T7 from Claude's Linux VM fails (the mount can't
+  seek), so cut test pieces in the VM's home folder and copy them over.
 - Keep the existing suite passing: `python -m unittest discover -s tests`
 - New graphics code gets its own tests in `tests/test_graphics.py`. Don't edit existing tests to make them pass.
 - James runs git himself from his Mac Terminal. Claude's shell on his Mac is a Linux VM that can't delete files,

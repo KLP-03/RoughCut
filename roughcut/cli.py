@@ -21,6 +21,12 @@ def parse_time(value: str) -> float:
         secs = secs * 60 + part
     return secs
 def main(argv=None):
+    import sys
+
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args and args[0] == "stills" and not Path("stills").exists():
+        from .stills import main as stills_main
+        return stills_main(args[1:])
     p = argparse.ArgumentParser(prog="roughcut", description="Turn raw footage into a Resolve rough cut, captions, vertical clips, and thumbnail options.")
     p.add_argument("video", help="source video file, or a folder of videos (each gets its own output folder)")
     p.add_argument("-o", "--out", help="output folder (default: <video name>_roughcut)")
@@ -44,7 +50,7 @@ def main(argv=None):
     p.add_argument("--no-panns", action="store_true", help="comedy: use the loudness fallback instead of the PANNS laugh model")
     p.add_argument("--recaption", action="store_true", help="keep the existing picks; redo clip captions with word timing, re-render the clips and rewrite the Resolve script")
     p.add_argument("--laughs", help="comedy: reuse an existing laughs.json instead of detecting laughs")
-    a = p.parse_args(argv)
+    a = p.parse_args(args)
     if a.clips is None:
         a.clips = 3 if a.comedy else 5  # stand-up sets are short: a few strong bits beats many weak ones
 
