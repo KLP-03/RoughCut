@@ -27,6 +27,9 @@ def main(argv=None):
     if args and args[0] == "stills" and not Path("stills").exists():
         from .stills import main as stills_main
         return stills_main(args[1:])
+    if args and args[0] == "recap" and not Path("recap").exists():
+        from .recap import main as recap_main
+        return recap_main(args[1:])
     p = argparse.ArgumentParser(prog="roughcut", description="Turn raw footage into a Resolve rough cut, captions, vertical clips, and thumbnail options.")
     p.add_argument("video", help="source video file, or a folder of videos (each gets its own output folder)")
     p.add_argument("-o", "--out", help="output folder (default: <video name>_roughcut)")

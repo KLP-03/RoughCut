@@ -21,6 +21,8 @@ Those live in the workspace on the T7: `/Volumes/T7 Shield/KLP Workspace` (see i
   pictures and tiny ffmpeg-made videos only. Its shot scoring (face sharpness, open eyes, movement) is meant to be
   shared by recap mode. Writing video files straight onto the T7 from Claude's Linux VM fails (the mount can't
   seek), so cut test pieces in the VM's home folder and copy them over.
+- Recap mode (`roughcut recap CLIPS --song SONG`, `roughcut/recap.py`) reuses the stills scoring. librosa is an
+  optional extra (`pip install -e ".[recap]"`); its tests skip without it. Tests use click tracks, never real songs.
 - Keep the existing suite passing: `python -m unittest discover -s tests`
 - New graphics code gets its own tests in `tests/test_graphics.py`. Don't edit existing tests to make them pass.
 - James runs git himself from his Mac Terminal. Claude's shell on his Mac is a Linux VM that can't delete files,

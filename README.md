@@ -114,6 +114,21 @@ roughcut stills a.mp4 b.mp4 --no-llm       # choose by score only
 - **Reruns.** Each clip's scan is saved in the output's `_work/scan` folder, so running again into the same output folder (say with a different `-n`) skips straight to the picking.
 - **Output.** Full-resolution JPEGs (quality 95, full color detail) named by clip and time, `contact_sheet.jpg`, `stills.json` with the score and the reason for each pick, and `_work/shortlist.jpg` with every candidate. Your footage is only read.
 
+### Recap mode
+
+Cuts a folder of event b-roll to the beat of a song: no dialogue, just shots over music, with an end card.
+
+```bash
+pip install -e ".[recap]"                                   # the beat tracker (librosa)
+roughcut recap Clips/ --song song.mp3 --end-card card.mp4   # 23 seconds of shots, then the card
+roughcut recap Clips/ --song video.mp4 --length 15 --start 1:04 --cut bar
+```
+
+- **The song.** Any audio or video file (only its audio is used). roughcut finds the beats and which beat starts each bar, then picks the loudest stretch of the song that starts on a bar, preferring the moment the song kicks in over a lull (`--start` to choose it yourself). The music runs on under the end card and fades out.
+- **The cuts.** One every two beats at most tempos, about a second a shot (`--cut beat`, `2beats`, `bar` or `auto`). The opening shot holds a bar. Cut points are rounded to frames from the start of the edit, so they stay on the beat for the whole recap.
+- **The shots.** Every clip is scored like the stills finder does it, about twice a second, and each shot uses the steadiest, sharpest stretch of its clip. Claude labels one frame from each clip: stage, crowd, room or unusable, who is in it, and how lively it looks. The edit opens on the room if there's a room shot, puts a crowd reaction after every few comics, never shows the same person twice in a row, spreads the time across people, uses each clip once, and saves the strongest stage shot for last. Without Claude every clip is a plain shot. Clips longer than 5 minutes (full show recordings) are skipped.
+- **Output.** `recap.mp4` (1080x1920, S-Log3 converted, the song and the end card), `recap.json` and `README.md` listing every shot (song time, clip, in point, length, who), and `_work/clips_*.jpg` contact sheets of what Claude saw.
+
 ### Building the timelines in DaVinci Resolve
 
 1. Open your project in Resolve.
@@ -128,14 +143,14 @@ Resolve creates a bin with one 1080x1920 timeline per clip, named with its numbe
 python -m unittest discover -s tests
 ```
 
-The tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and end-to-end runs. Comedy mode's tests use synthetic audio and fake laugh events, so no model is downloaded: event thresholding and merging, laugh-to-line matching, end extension and its cap, the comedy ranking, a fake PANNS model, a batch with a broken file, and a full run. The stills finder's tests use made-up pictures and small test videos made by ffmpeg: sharp beats blurred, exposure penalties, log detection, keyframe scanning, the close look finding the sharp frame, movement, near-duplicates, Claude's pick mocked (with a top-up and a fallback), and full runs.
+The tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and end-to-end runs. Comedy mode's tests use synthetic audio and fake laugh events, so no model is downloaded: event thresholding and merging, laugh-to-line matching, end extension and its cap, the comedy ranking, a fake PANNS model, a batch with a broken file, and a full run. The stills finder's tests use made-up pictures and small test videos made by ffmpeg: sharp beats blurred, exposure penalties, log detection, keyframe scanning, the close look finding the sharp frame, movement, near-duplicates, Claude's pick mocked (with a top-up and a fallback), and full runs. Recap mode's tests use synthetic click-track songs and small ffmpeg test videos: downbeats, skipping a quiet intro, cut points that stay on the beat, shot windows, the sequencing rules (room first, crowd reactions, no person twice in a row, gapless), Claude's labels mocked, and full renders with an end card.
 
 ## Roadmap
 
 - Show only the active speaker in wide shots, instead of stacking both
 - A clean mode that removes filler words and retakes from long-form footage
 - Animated captions and title cards rendered with [Remotion](https://www.remotion.dev/)
-- Recap mode: cut event b-roll, or several angles shot to one song, to the beat of a chosen track
+- Recap mode: a Resolve timeline with beat markers, and music videos (several angles shot to one song, synced by audio)
 - Comedy mode: learn each venue's laugh threshold from a few hand-marked sets, and split a full show recording into one set per comic
 
 ## About
