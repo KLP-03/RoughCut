@@ -205,6 +205,17 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(saved[1]["picked_by"], "score")              # Claude chose one: topped up to two
         self.assertNotEqual(saved[0]["time"], saved[1]["time"])
 
+    def test_claude_cannot_pick_one_clip_twice(self):
+        def two_from_one(sheet, k, n, model=None):
+            self.shortlist = k
+            return [{"number": i, "why": f"pick {i}"} for i in range(1, k + 1)]
+
+        with mock.patch.object(stills, "pick_with_llm", side_effect=two_from_one):
+            saved = self._run(use_llm=True)
+        self.assertEqual(len(saved), 2)
+        self.assertEqual(len({s["clip"] for s in saved}), 2)          # never two from one clip
+        self.assertTrue(all(s["picked_by"] == "claude" for s in saved))
+
     def test_run_falls_back_when_claude_fails(self):
         with mock.patch.object(stills, "pick_with_llm", side_effect=RuntimeError("no sign-in")):
             saved = self._run(use_llm=True)

@@ -380,9 +380,11 @@ Prefer:
 - the face in focus, eyes open (a laugh with closed eyes is fine only when the face is sharp)
 - a natural, flattering expression; avoid mid-word grimaces, mid-blink frames and awkward or exaggerated gestures
 - strong composition: the subject clear of clutter, the venue's sign or backdrop in frame is a plus
-- variety: different people and different kinds of shots, not the same person twice unless clearly different
+- variety: every photo a different person (one photo per comic or speaker), plus different kinds of shots
+- reject frames where the face is soft, in shadow or turned away, even if the scene looks good
 
-Return the numbers you choose, best first, each with a one-line reason."""
+Return up to {k} numbers, best first, each with a one-line reason; the first {n} that fit are used.
+Two candidates of the same person in the same clothes count as the same person: list only the better one."""
 
 PICKS_SCHEMA = {
     "type": "object",
@@ -548,12 +550,17 @@ def run(inputs, out: Path, n: int = 15, log: str = "auto", exposure: float = 1.0
     picks = []
     if use_llm and short:
         try:
-            chosen = valid_picks(pick_with_llm(sheet, len(short), n, model), len(short), n)
-            picks = [dict(short[i], why=why, picked_by="claude") for i, why in chosen]
+            chosen = valid_picks(pick_with_llm(sheet, len(short), n, model), len(short), len(short))
+            per = {}
+            for i, why in chosen:   # Claude's order, but never more than per_clip from one clip
+                c = short[i]
+                if per.get(c["clip"], 0) < per_clip and len(picks) < n:
+                    picks.append(dict(c, why=why, picked_by="claude"))
+                    per[c["clip"]] = per.get(c["clip"], 0) + 1
             if len(picks) < n:   # top up from the scores if Claude chose fewer
-                rest = choose_by_score([c for c in short if c not in [short[i] for i, _ in chosen]],
-                                       n - len(picks), per_clip)
-                picks += [dict(c, why="", picked_by="score") for c in rest]
+                used = {(p["clip"], p["t"]) for p in picks}
+                rest = [c for c in short if (c["clip"], c["t"]) not in used and per.get(c["clip"], 0) < per_clip]
+                picks += [dict(c, why="", picked_by="score") for c in choose_by_score(rest, n - len(picks), per_clip)]
         except Exception as e:  # no sign-in, offline, or an odd reply: the scores still give a good set
             print(f"  Claude's pick unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__}); choosing by score")
             picks = []
