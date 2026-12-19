@@ -59,8 +59,12 @@ def bursts(lengths, short: float = 0.2, run: int = 4) -> int:
 
 
 def cuts_on_hits(path: str, cuts: list[float]) -> bool | None:
-    """Whether the edit's cuts sit on the music's hits, judged against where random cuts would land. None when the
-    reference has no usable audio."""
+    """Whether the edit's cuts sit on the music's hits. None when the reference has no usable audio.
+
+    A picture cut and the audio hit it follows are measured a little differently (the cut is found on its first new
+    frame, the hit at its peak), so a careful editor's cuts all sit a steady few hundredths of a second off the hits.
+    What gives them away is that steadiness: their offsets cluster tightly, where cuts placed without regard to the
+    music scatter. Flash-montage cuts (a few frames apart) are left out; they follow their own rule."""
     try:
         import librosa
 
@@ -69,15 +73,20 @@ def cuts_on_hits(path: str, cuts: list[float]) -> bool | None:
         y = load_song(path)
     except (SystemExit, Exception):
         return None
-    if len(y) < 22050 * 3 or not cuts:
+    main = [c for i, c in enumerate(cuts)
+            if (i == 0 or c - cuts[i - 1] > 0.2) and (i + 1 == len(cuts) or cuts[i + 1] - c > 0.2)]
+    if len(y) < 22050 * 3 or len(main) < 4:
         return None
     onsets = librosa.onset.onset_detect(y=y, sr=22050, units="time")
     if len(onsets) < 4:
         return None
-    near = float(np.mean([np.min(np.abs(onsets - c)) < 0.06 for c in cuts]))
-    rnd = np.random.default_rng(0).uniform(0, len(y) / 22050, 300)
-    base = float(np.mean([np.min(np.abs(onsets - x)) < 0.06 for x in rnd]))
-    return near - base > 0.15
+
+    def steady(times):
+        offs = np.array([t - onsets[np.argmin(np.abs(onsets - t))] for t in times])
+        return float(np.mean(np.abs(offs - np.median(offs)) < 0.035))
+
+    rnd = np.random.default_rng(0).uniform(min(main), max(main), 300)
+    return steady(main) - steady(rnd) > 0.2
 
 
 def measure(path: str) -> dict:
@@ -139,7 +148,9 @@ Write the style brief as JSON:
   "the band mid-song", "the host with each comic")
 - avoid: up to 6 short phrases for moments to avoid
 - notes: one or two sentences on the feel to aim for
-Base it on what the references actually do and what the direction asks for. When they disagree, the direction wins."""
+Base it on what the references actually do and what the direction asks for. When they disagree, the direction wins.
+A reference may close on a logo or end card; the editor adds its own end card, so judge end_on (and everything
+else) by the real shots before it."""
 
 BRIEF_SCHEMA = {
     "type": "object",

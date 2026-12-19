@@ -304,9 +304,15 @@ class ClipTests(unittest.TestCase):
         gaps = [b - a for a, b in zip(where, where[1:])]
         self.assertGreater(len(set(gaps[:-1])), 1)                             # not a fixed rhythm
         self.assertTrue(all(g >= 3 for g in gaps))                             # at least two stage shots between
+        self.assertGreaterEqual(max(gaps[:-1]) - min(gaps[:-1]), 2)            # a real spread, not 5, 5, 5, 4
         alternating = recap.slot_kinds(10, False, True, crowd_every=1)
         self.assertNotIn(["crowd", "stage", "crowd"],
                          [alternating[i:i + 3] for i in range(len(alternating) - 2)])
+
+    def test_crowd_uses_the_moment_claude_saw(self):
+        rows = [{"t": float(t), "score": 5.0, "laugh": 0.9 if t >= 6 else 0.4} for t in np.arange(0, 10, 0.25)]
+        start, _ = recap.best_window(rows, 10.0, 1.0, mode="crowd", seen=2.0)
+        self.assertTrue(start - 0.25 <= 2.0 <= start + 1.25)                   # around the frame Claude judged
 
     def test_limit_crowd(self):
         kinds = ["room", "stage", "crowd", "stage", "crowd", "stage", "crowd", "stage", "crowd"]

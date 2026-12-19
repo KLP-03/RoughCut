@@ -49,6 +49,30 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(reference.combine([])["target"], reference.DEFAULT_STYLE["target"])
 
 
+def with_clicks(video, out, seconds):
+    """Put a click track (a click every half second) under a test edit."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_recap import click_track
+
+    song = click_track(Path(out).with_suffix(".wav"), bpm=120, seconds=seconds + 1, quiet_until=0)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", video, "-i", song, "-map", "0:v", "-map", "1:a",
+                    "-c:v", "copy", "-shortest", str(out)], check=True)
+    return str(out)
+
+
+class HitTests(unittest.TestCase):
+    def test_cuts_on_and_off_the_music(self):
+        with tempfile.TemporaryDirectory() as d:
+            # the click track starts at 0.5s and clicks every 0.5s: cuts on clicks vs cuts that ignore them
+            on = [1.0, 0.5, 1.0, 1.5, 0.5, 1.0, 0.5, 1.0, 1.5, 1.0]
+            off = [0.83, 0.61, 1.37, 0.71, 1.13, 0.57, 1.29, 0.93, 0.66, 1.4]
+            on_edit = with_clicks(make_edit(Path(d) / "on.mp4", on), Path(d) / "on_a.mp4", sum(on))
+            off_edit = with_clicks(make_edit(Path(d) / "off.mp4", off), Path(d) / "off_a.mp4", sum(off))
+            self.assertTrue(reference.measure(on_edit)["on_hits"])
+            self.assertFalse(reference.measure(off_edit)["on_hits"])
+
+
 class BriefTests(unittest.TestCase):
     def test_apply_brief(self):
         style = reference.apply_brief(dict(reference.DEFAULT_STYLE), {

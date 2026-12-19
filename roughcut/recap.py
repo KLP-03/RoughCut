@@ -227,7 +227,8 @@ def cut_grid(beats, start: float, length: float, per_shot: int, opener_bars: int
 
 # ---- the clips ---------------------------------------------------------------------------------------------------
 
-def best_window(rows: list[dict], clip_len: float, need: float, avoid=(), mode: str = "stage") -> tuple[float, float] | None:
+def best_window(rows: list[dict], clip_len: float, need: float, avoid=(), mode: str = "stage",
+                seen: float | None = None) -> tuple[float, float] | None:
     """The start of the best stretch of `need` seconds in a clip (from its scan rows), and its value. `avoid` lists
     stretches already used. None if nothing fits.
 
@@ -269,6 +270,10 @@ def best_window(rows: list[dict], clip_len: float, need: float, avoid=(), mode: 
         after = [r for r in pts if end - 0.1 < r["t"] <= end + 0.75]
         if mode == "crowd":
             s += 3.0 * float(np.mean([r.get("laugh", 0.0) for r in near]))
+            if seen is not None:
+                # Claude judged this clip on one frame; use the stretch around that moment, not another part of the
+                # clip it never saw (which can be blurred, or the laugh can be over)
+                s -= 0.0 if start - 0.25 <= seen <= start + need + 0.25 else 2.5 + 0.5 * min(abs(seen - start), 6.0)
             # in after the laugh has started, out before it fades
             s += EDGE_BONUS * 2 * min(max((r.get("laugh", 0.0) for r in before), default=0.0),
                                       max((r.get("laugh", 0.0) for r in after), default=0.0))
@@ -516,7 +521,8 @@ def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1, crowd_ev
     def next_gap():
         if rng is None:
             return every
-        return int(rng.integers(max(2, every - 1), every + 3))
+        # anywhere from about half to about double the average gap, so the rhythm never settles
+        return int(rng.integers(max(2, every // 2), max(every * 2, every + 3) + 1))
 
     kinds, run = [], 0
     gap = next_gap() if every else 0
@@ -579,12 +585,12 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
         if c["name"] in used_ranges:
             if not reuse or c.get("kind") == "crowd":   # a laugh shown twice reads as the same people twice
                 return None
-            w = best_window(c["rows"], c["duration"], need, used_ranges[c["name"]], mode)
+            w = best_window(c["rows"], c["duration"], need, used_ranges[c["name"]], mode, c.get("seen_t"))
             penalty = 3.0 * len(used_ranges[c["name"]])
         else:
             key = (round(need, 2), mode)
             if key not in c["windows"]:
-                c["windows"][key] = best_window(c["rows"], c["duration"], need, (), mode)
+                c["windows"][key] = best_window(c["rows"], c["duration"], need, (), mode, c.get("seen_t"))
             w, penalty = c["windows"][key], 0.0
         if w is None:
             return None
@@ -896,6 +902,7 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
         top = (max(c["rows"], key=lambda r: r["score"] + 4.0 * r.get("laugh", 0.0)) if c["rows"]
                else {"t": c["duration"] / 2})
         c["best_t"] = top["t"]
+        c["seen_t"] = top["t"]   # the moment Claude judges the clip by
         c["box"] = top.get("box")
         return stills.grab(c["video"], top["t"], 960, c["cube"])
 
