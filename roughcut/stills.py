@@ -282,6 +282,31 @@ def scan(video: str, cube: str | None, every: float = 1.0) -> list[dict]:
     return rows
 
 
+SCAN_VERSION = 1   # bump when scoring changes, so old caches are ignored
+
+
+def cached_scan(video: str, cube: str | None, every: float, cache_dir: Path, exposure: float = 1.0) -> list[dict]:
+    """scan(), saved per clip in the output's _work/scan folder. A rerun into the same output folder (to change
+    -n, or after a fix to the picking) skips straight to the picking. A changed clip or setting is scanned again."""
+    st = os.stat(video)
+    key = {"v": SCAN_VERSION, "size": st.st_size, "mtime": round(st.st_mtime), "every": every,
+           "color": f"slog3 {exposure:g}" if cube else "as shot"}
+    path = Path(cache_dir) / f"{Path(video).name}.json"
+    try:
+        saved = json.loads(path.read_text())
+        if saved.get("key") == key:
+            return saved["rows"]
+    except (OSError, ValueError):
+        pass
+    rows = scan(video, cube, every)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": key, "rows": rows}))
+    except OSError:
+        pass
+    return rows
+
+
 def moments(rows: list[dict], per_clip: int, gap: float = 4.0) -> list[dict]:
     """The best few moments in a clip, at least `gap` seconds apart."""
     picked = []
@@ -373,27 +398,38 @@ def choose_by_score(cands: list[dict], n: int, per_clip: int = 1) -> list[dict]:
 # ---- Claude's pick -----------------------------------------------------------------------------------------------
 
 PICK_PROMPT = """You are a photo editor choosing photos from video frames of an event (a comedy show, a church
-service, a concert or similar). The contact sheet shows {k} candidates, each numbered in its top-left corner.
+service, a concert or similar). The {pages} contact sheet(s) show {k} candidates, numbered 1 to {k} in each tile's
+top-left corner. Each tile shows the whole frame with a close-up of the main face underneath.
 
-Each tile shows the whole frame with a close-up of the main face underneath. Choose the {n} best photos to post.
-Prefer:
+Step 1, people: group every candidate by who is in it. The same person (same face, same clothes) is one group even
+when the frames come from different moments. Give each group a short label ("fur hat, NO WORRIES top").
+
+Step 2, picks: choose up to {n} photos to post, best first, at most one per person. Prefer:
 - the face in focus, eyes open (a laugh with closed eyes is fine only when the face is sharp)
 - a natural, flattering expression; avoid mid-word grimaces, mid-blink frames and awkward or exaggerated gestures
 - strong composition: the subject clear of clutter, the venue's sign or backdrop in frame is a plus
-- variety: every photo a different person (one photo per comic or speaker), plus different kinds of shots
 - reject frames where the face is soft, in shadow or turned away, even if the scene looks good
-
-Return up to {k} numbers, best first, each with a one-line reason; the first {n} that fit are used.
-Two candidates of the same person in the same clothes count as the same person: list only the better one."""
+Then, only if there are fewer than {n} people, list each person's next best frame after them, under "extras"."""
 
 PICKS_SCHEMA = {
     "type": "object",
-    "properties": {"picks": {"type": "array", "items": {
-        "type": "object",
-        "properties": {"number": {"type": "integer"}, "why": {"type": "string"}},
-        "required": ["number", "why"], "additionalProperties": False}}},
-    "required": ["picks"], "additionalProperties": False,
+    "properties": {
+        "people": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}, "numbers": {"type": "array", "items": {"type": "integer"}}},
+            "required": ["label", "numbers"], "additionalProperties": False}},
+        "picks": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"number": {"type": "integer"}, "why": {"type": "string"}},
+            "required": ["number", "why"], "additionalProperties": False}},
+        "extras": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"number": {"type": "integer"}, "why": {"type": "string"}},
+            "required": ["number", "why"], "additionalProperties": False}},
+    },
+    "required": ["people", "picks", "extras"], "additionalProperties": False,
 }
+SHEET_TILES = 12   # candidates per contact sheet sent to Claude, so each face stays big enough to judge
 
 
 def contact_sheet(frames, labels, boxes=None, cols: int = 6, tile_w: int = 240):
@@ -431,22 +467,69 @@ def contact_sheet(frames, labels, boxes=None, cols: int = 6, tile_w: int = 240):
     return sheet
 
 
-def pick_with_llm(sheet, k: int, n: int, model: str | None = None) -> list[dict]:
+def pick_with_llm(sheets, k: int, n: int, model: str | None = None) -> dict:
+    """Claude's choice from one or more contact sheets: {"people": [...], "picks": [...], "extras": [...]}."""
     import anthropic
 
     from .select import DEFAULT_MODEL
 
-    buf = io.BytesIO()
-    sheet.save(buf, "JPEG", quality=85)
+    content = []
+    for sheet in sheets:
+        buf = io.BytesIO()
+        sheet.save(buf, "JPEG", quality=85)
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": base64.b64encode(buf.getvalue()).decode()}})
+    content.append({"type": "text", "text": PICK_PROMPT.format(k=k, n=n, pages=len(sheets))})
     msg = anthropic.Anthropic().messages.create(
-        model=model or DEFAULT_MODEL, max_tokens=4000,
+        model=model or DEFAULT_MODEL, max_tokens=8000,
         output_config={"format": {"type": "json_schema", "schema": PICKS_SCHEMA}},
-        messages=[{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                         "data": base64.b64encode(buf.getvalue()).decode()}},
-            {"type": "text", "text": PICK_PROMPT.format(k=k, n=n)}]}])
+        messages=[{"role": "user", "content": content}])
     raw = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
-    return json.loads(raw)["picks"]
+    return json.loads(raw)
+
+
+def apply_picks(short: list[dict], result: dict, n: int, per_clip: int = 1) -> list[dict]:
+    """Turn Claude's answer into the final set, enforcing the rules in code rather than trusting the reply:
+    one photo per person first (by Claude's grouping), never more than per_clip from one clip, then a second photo
+    of someone only if there aren't enough people, then the best scores to fill any gap."""
+    k = len(short)
+    person = {}
+    for g in result.get("people", []):
+        for num in g.get("numbers", []):
+            if isinstance(num, int) and 1 <= num <= k:
+                person.setdefault(num - 1, g.get("label", ""))
+    out, per_clip_n, people = [], {}, set()
+
+    def take(i, why, by, repeat_ok):
+        c = short[i]
+        who = person.get(i, f"#{i}")   # ungrouped: counts as its own person
+        if any(o is c for o, _, _ in out) or per_clip_n.get(c["clip"], 0) >= per_clip:
+            return
+        if who in people and not repeat_ok:
+            return
+        out.append((c, why, by))
+        per_clip_n[c["clip"]] = per_clip_n.get(c["clip"], 0) + 1
+        people.add(who)
+
+    chosen = valid_picks(result.get("picks", []), k, k)
+    extras = valid_picks(result.get("extras", []), k, k)
+
+    def fill_from_scores(repeat_ok):
+        rest = [c for c in short if not any(o is c for o, _, _ in out)
+                and (repeat_ok or person.get(short.index(c), f"#{short.index(c)}") not in people)]
+        for c in choose_by_score(rest, k, per_clip):
+            if len(out) < n:
+                take(short.index(c), "", "score", repeat_ok)
+
+    for i, why in chosen + extras:          # 1. Claude's picks, one per person
+        if len(out) < n:
+            take(i, why, "claude", False)
+    fill_from_scores(False)                 # 2. people Claude didn't pick, best score first
+    for i, why in chosen + extras:          # 3. only then a second photo of someone, Claude's order
+        if len(out) < n:
+            take(i, why, "claude", True)
+    fill_from_scores(True)                  # 4. anything left
+    return [dict(c, why=why, picked_by=by, person=person.get(short.index(c), "")) for c, why, by in out[:n]]
 
 
 def valid_picks(picks: list[dict], k: int, n: int) -> list[tuple[int, str]]:
@@ -510,7 +593,7 @@ def run(inputs, out: Path, n: int = 15, log: str = "auto", exposure: float = 1.0
         else:
             d = duration(v)
             cube = cube_path if is_log([grab(v, d * q, 480) for q in (0.2, 0.5, 0.8)]) else None
-        rows = scan(v, cube, every)
+        rows = cached_scan(v, cube, every, work / "scan", exposure)
         return v, cube, rows, moments(rows, max(per_clip, 2))
 
     cands = []
@@ -550,17 +633,10 @@ def run(inputs, out: Path, n: int = 15, log: str = "auto", exposure: float = 1.0
     picks = []
     if use_llm and short:
         try:
-            chosen = valid_picks(pick_with_llm(sheet, len(short), n, model), len(short), len(short))
-            per = {}
-            for i, why in chosen:   # Claude's order, but never more than per_clip from one clip
-                c = short[i]
-                if per.get(c["clip"], 0) < per_clip and len(picks) < n:
-                    picks.append(dict(c, why=why, picked_by="claude"))
-                    per[c["clip"]] = per.get(c["clip"], 0) + 1
-            if len(picks) < n:   # top up from the scores if Claude chose fewer
-                used = {(p["clip"], p["t"]) for p in picks}
-                rest = [c for c in short if (c["clip"], c["t"]) not in used and per.get(c["clip"], 0) < per_clip]
-                picks += [dict(c, why="", picked_by="score") for c in choose_by_score(rest, n - len(picks), per_clip)]
+            pages = [contact_sheet(frames[i:i + SHEET_TILES], range(i + 1, i + 1 + len(frames[i:i + SHEET_TILES])),
+                                   [c.get("box") for c in short[i:i + SHEET_TILES]])
+                     for i in range(0, len(short), SHEET_TILES)]
+            picks = apply_picks(short, pick_with_llm(pages, len(short), n, model), n, per_clip)
         except Exception as e:  # no sign-in, offline, or an odd reply: the scores still give a good set
             print(f"  Claude's pick unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__}); choosing by score")
             picks = []
@@ -574,7 +650,7 @@ def run(inputs, out: Path, n: int = 15, log: str = "auto", exposure: float = 1.0
         w, h = save_full(p["video"], p["t"], p["cube"], dest)
         saved.append({"file": dest.name, "clip": p["clip"], "time": p["t"], "size": [w, h], "score": p["score"],
                       "eyes": p.get("eyes", 0), "face": p.get("face", False), "color": "S-Log3 converted" if p["cube"] else "as shot",
-                      "picked_by": p["picked_by"], "why": p.get("why", "")})
+                      "picked_by": p["picked_by"], "person": p.get("person", ""), "why": p.get("why", "")})
         print(f"  {dest.name} ({w}x{h})" + (f": {p['why']}" if p.get("why") else ""))
     finals = [(grab(p["video"], p["t"], 960, p["cube"]), p.get("box")) for p in picks]
     finals = [(f, b) for f, b in finals if f is not None]

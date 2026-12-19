@@ -92,6 +92,27 @@ class ChoiceTests(unittest.TestCase):
                  {"why": "no number"}, {"number": "2", "why": "b"}, {"number": 1}]
         self.assertEqual(stills.valid_picks(picks, k=5, n=2), [(2, "a"), (1, "b")])
 
+    def test_apply_picks_one_per_person(self):
+        short = [{"clip": c, "t": t, "score": 10 - i, "hash": 1 << (i * 5)}
+                 for i, (c, t) in enumerate([("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)])]
+        result = {"people": [{"label": "fur hat", "numbers": [1, 3]}, {"label": "beanie", "numbers": [2, 4]},
+                             {"label": "cap", "numbers": [5]}],
+                  "picks": [{"number": 1, "why": "x"}, {"number": 3, "why": "same person again"},
+                            {"number": 2, "why": "y"}],
+                  "extras": [{"number": 4, "why": "beanie, second look"}]}
+        three = stills.apply_picks(short, result, 3)
+        self.assertEqual([p["clip"] for p in three], ["a", "b", "e"])   # one each; the cap fills from the scores
+        self.assertEqual([p["picked_by"] for p in three], ["claude", "claude", "score"])
+        self.assertEqual(three[0]["person"], "fur hat")
+        # asked for more photos than there are people: every person once, then second looks in Claude's order
+        five = stills.apply_picks(short, result, 5)
+        self.assertEqual([p["clip"] for p in five], ["a", "b", "e", "c", "d"])
+
+    def test_apply_picks_ignores_bad_numbers(self):
+        short = [{"clip": "a", "t": 1, "score": 5, "hash": 0}, {"clip": "b", "t": 2, "score": 4, "hash": 0xFFFF}]
+        result = {"people": [{"label": "x", "numbers": [0, 9, 1]}], "picks": [{"number": 9, "why": ""}], "extras": []}
+        self.assertEqual([p["clip"] for p in stills.apply_picks(short, result, 2)], ["a", "b"])
+
     def test_stamp(self):
         self.assertEqual(stills.stamp(75.25), "01m15-25s")
         self.assertEqual(stills.stamp(4.5), "00m04-50s")
@@ -156,6 +177,16 @@ class VideoTests(unittest.TestCase):
         sparse = make_video(self.dir / "b.mp4", keyint=48)  # one keyframe: decode at the asked rate instead
         self.assertEqual(len(stills.scan(sparse, None, every=1.0)), 4)
 
+    def test_scan_cache(self):
+        v = make_video(self.dir / "a.mp4", seconds=2)
+        first = stills.cached_scan(v, None, 1.0, self.dir / "scan")
+        self.assertTrue((self.dir / "scan" / "a.mp4.json").exists())
+        with mock.patch.object(stills, "scan", side_effect=AssertionError("should use the cache")):
+            self.assertEqual(stills.cached_scan(v, None, 1.0, self.dir / "scan"), first)
+        with mock.patch.object(stills, "scan", return_value=[]) as fresh:   # a different setting scans again
+            stills.cached_scan(v, "x.cube", 1.0, self.dir / "scan")
+        fresh.assert_called_once()
+
     def test_refine_finds_the_sharp_frame(self):
         # Sharp pattern for the first half second, heavily blurred after: the close look should stay early.
         sharp = self.dir / "sharp.mp4"
@@ -198,7 +229,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(json.loads((out / "stills.json").read_text())["stills"], saved)
 
     def test_run_with_claude_and_top_up(self):
-        with mock.patch.object(stills, "pick_with_llm", return_value=[{"number": 2, "why": "eyes open, big smile"}]):
+        with mock.patch.object(stills, "pick_with_llm", return_value={"people": [], "picks": [{"number": 2, "why": "eyes open, big smile"}], "extras": []}):
             saved = self._run(use_llm=True)
         self.assertEqual(saved[0]["picked_by"], "claude")
         self.assertEqual(saved[0]["why"], "eyes open, big smile")
@@ -206,9 +237,8 @@ class VideoTests(unittest.TestCase):
         self.assertNotEqual(saved[0]["time"], saved[1]["time"])
 
     def test_claude_cannot_pick_one_clip_twice(self):
-        def two_from_one(sheet, k, n, model=None):
-            self.shortlist = k
-            return [{"number": i, "why": f"pick {i}"} for i in range(1, k + 1)]
+        def two_from_one(sheets, k, n, model=None):
+            return {"people": [], "picks": [{"number": i, "why": f"pick {i}"} for i in range(1, k + 1)], "extras": []}
 
         with mock.patch.object(stills, "pick_with_llm", side_effect=two_from_one):
             saved = self._run(use_llm=True)
