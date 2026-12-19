@@ -98,7 +98,7 @@ _MODELS = {}
 
 
 def transcribe_window(path: str, start: float, end: float, model_size: str = "small", language: str | None = None,
-                      device: str = "auto") -> list[dict]:
+                      device: str = "auto", vad: bool = True) -> list[dict]:
     """Transcribe just start..end of a video with word timings, in source seconds. Used for clip captions: a short
     window is quick, and word timings put each caption on screen exactly when it is said."""
     from faster_whisper import WhisperModel
@@ -107,7 +107,8 @@ def transcribe_window(path: str, start: float, end: float, model_size: str = "sm
     if key not in _MODELS:
         _MODELS[key] = WhisperModel(model_size, device=device, compute_type="auto")
     audio = load_audio(path, start=start, duration=end - start)
-    segments, _info = _MODELS[key].transcribe(audio, language=language, vad_filter=True, word_timestamps=True)
+    segments, _info = _MODELS[key].transcribe(audio, language=language, vad_filter=vad, word_timestamps=True,
+                                               condition_on_previous_text=vad)
     out = []
     for seg in segments:
         words = [{"w": w.word.strip(), "start": round(w.start + start, 3), "end": round(w.end + start, 3)}

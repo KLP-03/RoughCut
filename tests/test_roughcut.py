@@ -268,3 +268,20 @@ class CaptionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class WordCaptionTests(unittest.TestCase):
+    def test_captions_follow_word_timing_relative_to_clip(self):
+        from roughcut.transcribe import words_to_srt
+        words = "Like, they arrested a masseuse by my house the other day.".split()
+        segs = [{"words": [{"w": w, "start": 100 + i * 0.4, "end": 100 + i * 0.4 + 0.3} for i, w in enumerate(words)]}]
+        srt = words_to_srt(segs, 100.0, 110.0)
+        self.assertTrue(srt.startswith("1\n00:00:00,000 --> "))
+        self.assertIn("by my house the other day.", srt)
+        self.assertNotIn("00:00:10", srt)  # nothing past the clip's end
+
+    def test_words_outside_clip_are_left_out(self):
+        from roughcut.transcribe import words_to_srt
+        segs = [{"words": [{"w": "before", "start": 1.0, "end": 1.3}, {"w": "inside", "start": 5.0, "end": 5.4}]}]
+        srt = words_to_srt(segs, 4.0, 8.0)
+        self.assertIn("inside", srt)
+        self.assertNotIn("before", srt)

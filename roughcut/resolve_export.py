@@ -134,6 +134,26 @@ for number in clip_numbers:
             break
     timeline.AddTrack("video")
     project.SetCurrentTimeline(timeline)  # AppendToTimeline places clips on the current timeline
+    # Captions go on first: Resolve ignores recordFrame for subtitles and appends them after whatever is
+    # already on the timeline, so on an empty timeline they land at the start, lined up with the video.
+    srt = os.path.join(CLIPS_DIR, f"clip_{number:02d}.srt")  # captions, timed from the clip's first frame
+    if os.path.exists(srt):
+        subs = pool.ImportMedia([srt]) or []
+        sub_ok = False
+        if subs:
+            if timeline.GetTrackCount("subtitle") == 0:
+                timeline.AddTrack("subtitle")
+            info = {"mediaPoolItem": subs[0], "recordFrame": timeline.GetStartFrame(), "trackIndex": 1}
+            frames = subs[0].GetClipProperty("Frames")
+            if str(frames).isdigit() and int(frames) > 0:
+                info.update(startFrame=0, endFrame=int(frames) - 1)
+            try:
+                pool.AppendToTimeline([info])
+                sub_ok = bool(timeline.GetItemListInTrack("subtitle", 1))
+            except Exception:
+                sub_ok = False
+        if not sub_ok:
+            print(f"roughcut: captions are in the bin as clip_{number:02d}.srt; drag it to the start of the subtitle track in", name)
     cursor = timeline.GetStartFrame()  # where the next shot starts; always the real end of the last one
 
     for shot in [s for s in PLAN["shots"] if s["clip"] == number]:
@@ -164,24 +184,6 @@ for number in clip_numbers:
                 placed_end = clip_item.GetEnd()
         if placed_end is not None:
             cursor = placed_end
-    srt = os.path.join(CLIPS_DIR, f"clip_{number:02d}.srt")  # captions, timed from the clip's first frame
-    if os.path.exists(srt):
-        subs = pool.ImportMedia([srt]) or []
-        sub_ok = False
-        if subs:
-            if timeline.GetTrackCount("subtitle") == 0:
-                timeline.AddTrack("subtitle")
-            info = {"mediaPoolItem": subs[0], "recordFrame": timeline.GetStartFrame(), "trackIndex": 1}
-            frames = subs[0].GetClipProperty("Frames")
-            if str(frames).isdigit() and int(frames) > 0:
-                info.update(startFrame=0, endFrame=int(frames) - 1)
-            try:
-                pool.AppendToTimeline([info])
-                sub_ok = bool(timeline.GetItemListInTrack("subtitle", 1))
-            except Exception:
-                sub_ok = False
-        if not sub_ok:
-            print(f"roughcut: captions are in the bin as clip_{number:02d}.srt; drag it to the start of the subtitle track in", name)
     for mk in PLAN.get("markers", {}).get(str(number), []):  # comedy mode: see the laughs while trimming
         timeline.AddMarker(mk["frame"], mk["color"], mk["name"], mk["note"], mk["duration"])
     print("roughcut: built", name)

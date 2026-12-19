@@ -42,6 +42,15 @@ def write_captions(segs, clips, out: Path, video: str | None = None, model: str 
         elif video:
             try:
                 timed = transcribe_window(video, c["start"], c["end"], model, language)
+                expected = sum(len(s["text"].split()) for s in clip_segs)
+                got = lambda t: sum(len(s["words"]) for s in t)
+                if expected and got(timed) < 0.6 * expected:
+                    # Whisper sometimes stops early on a short window; try again without the silence filter
+                    retry = transcribe_window(video, c["start"], c["end"], model, language, vad=False)
+                    if got(retry) > got(timed):
+                        timed = retry
+                    if got(timed) < 0.6 * expected:
+                        print(f"  clip {i}: word-timed pass caught {got(timed)} of ~{expected} words; check its captions")
                 if laughs:
                     from .laughs import drop_laugh_words
                     timed = drop_laugh_words(timed, laughs)  # same clean-up as the full transcript

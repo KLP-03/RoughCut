@@ -112,7 +112,7 @@ def place(info):
     item = placed[0]
     if end_offset is None:
         want = info["endFrame"] - info["startFrame"] + 1
-        end_offset = want - item.GetDuration()
+        end_offset = 1 if want - item.GetDuration() == 1 else 0  # only the 1-frame endFrame quirk
     return item
 
 
