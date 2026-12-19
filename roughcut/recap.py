@@ -46,8 +46,9 @@ FINAL_SHOT = 0.9            # the closing shot (the crowd laugh before the end c
 LEAD_BEATS = 5              # beats of lead-in before the drop: room shots, then the roll call
 FLASH_BEATS = 2             # the roll call's length, ending on the drop
 FLASH_FRAMES = 2            # frames per face in the roll call
-REPEAT_GAP = 6              # the same person can come back, but not within this many shots
-REUSE_PENALTY = 2.0         # each earlier appearance of a person costs this much, so more of the lineup gets in
+REPEAT_GAP = 8              # the same person can come back, but not within this many shots
+REUSE_PENALTY = 4.0         # each earlier appearance of a person costs this much: everyone gets a turn first
+MAX_HANDOFFS = 3            # host-to-performer hand-offs placed through the edit, at most
 MOVE_WEIGHT = 0.5           # how much a shot gains for the person moving (gestures, dancing), on a log scale
 TALK_MIN = 0.3              # a stage shot needs the performer speaking or singing at least this much (0 to 1)
 PERFORMER_GAP = 8           # a performer seen in the crowd stays at least this many shots from their stage shots
@@ -297,6 +298,9 @@ def best_window(rows: list[dict], clip_len: float, need: float, avoid=(), mode: 
         talk = float(np.mean([r.get("speech", 1.0) for r in near]))
         if mode in ("stage", "punch"):
             s += 1.5 * talk - (4.0 if talk < TALK_MIN else 0.0)
+        if mode == "handoff" and seen is not None:
+            # the hand-off itself (the handshake, the hug) has to be in the shot
+            s -= 0.0 if start - 0.25 <= seen <= start + need + 0.25 else 6.0 + min(abs(seen - start), 6.0)
         if mode == "punch":
             end = start + need
             landing = [r.get("laugh", 0.0) for r in pts if end - 0.5 <= r["t"] <= end + 1.0]
@@ -543,6 +547,95 @@ def apply_tags(clips: list[dict], tags: list[dict]) -> None:
                 c["note"] = (c["note"] + "; left out: nobody visibly engaged").strip("; ")
 
 
+# ---- hand-offs: the host bringing each act on ---------------------------------------------------------------------
+
+HANDOFF_PROMPT = """You are editing a recap of a live event (a comedy show, a church service, a concert). Each numbered
+tile is a moment from a stage clip, often the start of a performer's time on stage. Which tiles show a hand-off:
+the host (or MC, or worship leader) greeting the next performer on stage, shaking hands, hugging, dapping up,
+passing the mic, or one walking off as the other arrives? Two people on stage interacting is the sign; one person
+alone at the mic is not. Only list clear hand-offs, with a few words on what each shows."""
+
+HANDOFF_SCHEMA = {
+    "type": "object",
+    "properties": {"handoffs": {"type": "array", "items": {
+        "type": "object", "properties": {"number": {"type": "integer"}, "note": {"type": "string"}},
+        "required": ["number", "note"], "additionalProperties": False}}},
+    "required": ["handoffs"], "additionalProperties": False,
+}
+MAX_HANDOFF_CANDIDATES = 48
+
+
+def handoff_candidates(clips: list[dict]) -> list[tuple[dict, float]]:
+    """Moments worth asking about: in each stage clip, the best frame with two or more people in it, or else its
+    opening second (a performer's clip usually starts as they're brought on). Two-person moments come first."""
+    two, opening = [], []
+    for c in clips:
+        if c.get("kind", "stage") != "stage" or not c.get("rows"):
+            continue
+        many = [r for r in c["rows"] if r.get("faces", 0) >= 2]
+        if many:
+            two.append((c, max(many, key=lambda r: r["score"])["t"]))
+        else:
+            opening.append((c, min(0.6, c["duration"] / 2)))
+    return (two + opening)[:MAX_HANDOFF_CANDIDATES]
+
+
+def handoffs_with_llm(pages, k: int, model: str | None = None) -> list[dict]:
+    import base64
+    import io
+
+    import anthropic
+
+    from .select import DEFAULT_MODEL
+
+    content = []
+    for sheet in pages:
+        buf = io.BytesIO()
+        sheet.save(buf, "JPEG", quality=85)
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": base64.b64encode(buf.getvalue()).decode()}})
+    content.append({"type": "text", "text": HANDOFF_PROMPT + f"\n\nThere are {k} tiles."})
+    msg = anthropic.Anthropic().messages.create(
+        model=model or DEFAULT_MODEL, max_tokens=4000,
+        output_config={"format": {"type": "json_schema", "schema": HANDOFF_SCHEMA}},
+        messages=[{"role": "user", "content": content}])
+    raw = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
+    return json.loads(raw)["handoffs"]
+
+
+def mark_handoffs(cands: list[tuple[dict, float]], found: list[dict]) -> int:
+    """Record Claude's confirmed hand-offs on their clips (the moment, and what it shows). Returns how many."""
+    n = 0
+    for h in found:
+        try:
+            i = int(h["number"]) - 1
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= i < len(cands) and cands[i][0].get("handoff_t") is None:
+            c, t = cands[i]
+            c["handoff_t"] = t
+            c["handoff_note"] = str(h.get("note", ""))
+            n += 1
+    return n
+
+
+def place_handoffs(kinds: list[str], available: int, most: int = MAX_HANDOFFS) -> list[str]:
+    """Turn a few stage slots into hand-off slots, spread through the edit: about one every dozen shots, at most
+    `most`, never the first or last shot and never right after another hand-off."""
+    kinds = list(kinds)
+    n = min(available, most, max(1, round(len(kinds) / 12))) if available and most else 0
+    taken = []
+    for j in range(n):
+        want = round((j + 1) * len(kinds) / (n + 1))
+        options = [i for i in range(1, len(kinds) - 1) if kinds[i] == "stage" and all(abs(i - t) > 2 for t in taken)]
+        if not options:
+            break
+        i = min(options, key=lambda i: abs(i - want))
+        kinds[i] = "handoff"
+        taken.append(i)
+    return kinds
+
+
 # ---- the edit ----------------------------------------------------------------------------------------------------
 
 def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1, crowd_every: int = CROWD_EVERY,
@@ -614,6 +707,8 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
 
     def mode_for(c, idx):
         kind = c.get("kind", "stage")
+        if kinds[idx] == "handoff" and c.get("handoff_t") is not None:
+            return "handoff"
         if kind == "stage" and idx + 1 < len(kinds) and kinds[idx + 1] == "crowd":
             return "punch"
         return kind
@@ -623,12 +718,14 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
         if c["name"] in used_ranges:
             if not reuse or c.get("kind") == "crowd":   # a laugh shown twice reads as the same people twice
                 return None
-            w = best_window(c["rows"], c["duration"], need, used_ranges[c["name"]], mode, c.get("seen_t"))
+            w = best_window(c["rows"], c["duration"], need, used_ranges[c["name"]], mode,
+                            c.get("handoff_t") if mode == "handoff" else c.get("seen_t"))
             penalty = 3.0 * len(used_ranges[c["name"]])
         else:
             key = (round(need, 2), mode)
             if key not in c["windows"]:
-                c["windows"][key] = best_window(c["rows"], c["duration"], need, (), mode, c.get("seen_t"))
+                c["windows"][key] = best_window(c["rows"], c["duration"], need, (), mode,
+                                                c.get("handoff_t") if mode == "handoff" else c.get("seen_t"))
             w, penalty = c["windows"][key], 0.0
         if w is None:
             return None
@@ -678,7 +775,10 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
             for reuse in (False, True):
                 for want_kind in (kinds[idx], None):
                     for c in usable:
-                        if want_kind and c.get("kind", "stage") != want_kind:
+                        if want_kind == "handoff":
+                            if c.get("handoff_t") is None:
+                                continue
+                        elif want_kind and c.get("kind", "stage") != want_kind:
                             continue
                         if strict and clash(c, idx):
                             continue
@@ -694,10 +794,14 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
         if not best:
             continue
         c, (t0, _), _ = best
+        if kinds[idx] == "handoff" and c.get("handoff_t") is not None and t0 <= c["handoff_t"] <= t0 + need + 0.25:
+            ch_kind = "handoff"
+        else:
+            ch_kind = None
         used_ranges.setdefault(c["name"], []).append((t0, t0 + need))
         who = c.get("person") or c["name"]
         uses[who] = uses.get(who, 0) + 1
-        chosen[idx] = {"clip": c, "in": t0}
+        chosen[idx] = {"clip": c, "in": t0, "kind": ch_kind}
 
     shots = []
     for idx, ch in enumerate(chosen):
@@ -716,8 +820,10 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
         shots.append({"talking": talk, "laugh_at_end": round(float(laugh_after), 2),
                       "slot": idx, "song_start": round(a, 3), "song_end": round(b, 3), "duration": round(b - a, 3),
                       "clip": c["name"], "video": c["video"], "in": ch["in"], "out": round(ch["in"] + b - a, 3),
-                      "kind": c.get("kind", "stage"), "person": c.get("person", ""), "energy": c.get("energy", 3),
-                      "note": c.get("note", ""), "cube": c.get("cube")})
+                      "kind": ch.get("kind") or c.get("kind", "stage"), "person": c.get("person", ""),
+                      "energy": c.get("energy", 3),
+                      "note": c.get("handoff_note", "") if ch.get("kind") == "handoff" else c.get("note", ""),
+                      "cube": c.get("cube")})
     if shots and shots[0]["song_start"] > slots[0][0]:   # an empty opening slot: the first shot starts earlier
         shots[0]["song_start"] = round(slots[0][0], 3)
         shots[0]["duration"] = round(shots[0]["song_end"] - shots[0]["song_start"], 3)
@@ -750,6 +856,66 @@ def roll_call(clips: list[dict], start: float, end: float, frames: int = FLASH_F
                     "clip": c["name"], "video": c["video"], "in": round(t0, 3), "out": round(t0 + b - a, 3),
                     "kind": "roll call", "person": c.get("person", ""), "energy": c.get("energy", 3),
                     "note": "lineup flash", "cube": c.get("cube")})
+    return out
+
+
+def shot_size(c: dict) -> float:
+    """How tight a clip is framed: the typical height of the main face as a share of the frame (a wide shot is small,
+    a close-up large). 0 when no face was found."""
+    faces = [r.get("face_h", 0.0) for r in c.get("rows", []) if r.get("face")]
+    return float(np.median(faces)) if faces else 0.0
+
+
+def angle_runs(shots: list[dict], clips: list[dict], rng=None, longest: int = 3) -> list[dict]:
+    """The same moment from two or three framings back to back, the way an editor covers a beat with the wide, the
+    medium and the close: after a stage shot (or a hand-off), the next stage slot or two can go to the clip the
+    camera rolled just before or after it, on the same person (after a hand-off, on whoever was brought on), framed
+    noticeably wider or tighter. Prefers working in (wide to close). Each clip is still used once."""
+    order = {c["name"]: i for i, c in enumerate(sorted(clips, key=lambda c: c["name"]))}
+    by_name = {c["name"]: c for c in clips}
+    used = {s["clip"] for s in shots}
+    out = [dict(s) for s in shots]
+    i = 0
+    while i < len(out) - 1:
+        s = out[i]
+        if s["kind"] not in ("stage", "handoff") or s["clip"] not in by_name:
+            i += 1
+            continue
+        want = int(rng.choice([1, 2, 2, 3])) if rng is not None else 2
+        want = min(want, longest)
+        run, prev = 1, by_name[s["clip"]]
+        while run < want and i + run < len(out) and out[i + run]["kind"] == "stage":
+            slot = out[i + run]
+            need = slot["song_end"] - slot["song_start"]
+            size = shot_size(prev)
+            best = None
+            for c in clips:
+                if c["name"] in used or c.get("kind", "stage") != "stage":
+                    continue
+                gap = abs(order[c["name"]] - order[prev["name"]])
+                if gap == 0 or gap > 2:
+                    continue
+                if s["kind"] != "handoff" and (c.get("person") or c["name"]) != (prev.get("person") or prev["name"]):
+                    continue
+                other = shot_size(c)
+                if size and other and 0.77 < other / size < 1.3:
+                    continue    # the same framing: that's a repeat, not another angle
+                w = best_window(c["rows"], c["duration"], need, (), "stage")
+                if w is None:
+                    continue
+                value = w[1] - 0.5 * gap + (0.5 if other > size else 0.0)   # working in reads best
+                if best is None or value > best[2]:
+                    best = (c, w[0], value)
+            if best is None:
+                break
+            c, t0, _ = best
+            out[i + run] = dict(slot, clip=c["name"], video=c["video"], cube=c.get("cube"), **{"in": t0},
+                                out=round(t0 + need, 3), kind="stage", person=c.get("person", ""),
+                                energy=c.get("energy", 3), note=(c.get("note", "") + "; another angle").strip("; "))
+            used.add(c["name"])
+            prev = c
+            run += 1
+        i += run
     return out
 
 
@@ -792,7 +958,11 @@ def build_edit(clips: list[dict], song: dict, s0: float, drop: float, length: fl
     main_slots = list(zip(marks, marks[1:]))
     main_kinds = slot_kinds(len(main_slots), has_room and not lead_slots, has_crowd, 1,
                             st.get("crowd_every", CROWD_EVERY), st.get("end_on", "crowd"), rng)
+    main_kinds = place_handoffs(main_kinds, sum(c.get("handoff_t") is not None for c in usable),
+                                int(st.get("handoffs", 0)))
     shots = sequence(clips, lead_slots + main_slots, lead_kinds + main_kinds, rng=rng, style=st)
+    if st.get("angle_runs"):
+        shots = angle_runs(shots, usable, rng)
     return sorted(shots + flash_shots, key=lambda x: x["song_start"])
 
 
@@ -879,6 +1049,8 @@ def resolve_plan(shots: list[dict], info: dict, name: str, cube: str | None = No
     for p, n in zip(pieces, counts):
         if p["kind"] == "crowd":
             markers.append({"frame": at, "color": "Green", "name": "crowd reaction", "note": p["label"]})
+        elif p["kind"] == "handoff":
+            markers.append({"frame": at, "color": "Yellow", "name": "host hand-off", "note": p["label"]})
         at += n
     song_fps = video_fps(info["song"])
     card_fps = video_fps(card) if card else fps
@@ -985,7 +1157,7 @@ print(f"roughcut: built '{timeline.GetName()}': {len(PLAN['pieces']) - misses} s
       + (f" ({misses} FAILED to place)" if misses else "") + (", the end card" if PLAN["end_card"] else "")
       + f", the song, {len(PLAN['markers'])} markers"
       + (f"; the S-Log3 conversion LUT on {luts} shots" if PLAN["lut"] else ""))
-print("roughcut: markers: Red = the drop, Blue = beats, Green = crowd reactions")
+print("roughcut: markers: Red = the drop, Blue = beats, Green = crowd reactions, Yellow = host hand-offs")
 if PLAN["lut"] and not luts:
     print("roughcut: the LUT couldn't be applied by script; add " + PLAN["lut"] + " on node 1, or grade as usual")
 '''
@@ -1028,7 +1200,7 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
         cut: str = "auto", log: str = "auto", exposure: float = 1.0, max_minutes: float = 5.0, use_llm: bool = True,
         model: str | None = None, workers: int | None = None, render_video: bool = True, section: str = "drop",
         flash: bool = True, use_panns: bool = True, seed: int | None = None, references=None,
-        prompt: str = "", roll_call: bool = False) -> dict:
+        prompt: str = "", roll_call: bool = False, crowd_share: float | None = None) -> dict:
     import os
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1038,7 +1210,7 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     workers = workers or max(2, min(6, (os.cpu_count() or 4) // 2))
     song_path = str(song)
     skip = ({Path(song_path).resolve()} | ({Path(end_card).resolve()} if end_card else set())
-            | {Path(r).resolve() for r in (references or [])})
+            | {Path(r if isinstance(r, (str, Path)) else r[0]).resolve() for r in (references or [])})
     videos = [v for v in stills.find_videos(inputs, max_minutes) if Path(v).resolve() not in skip]
     if not videos:
         raise SystemExit("No clips to cut. Check the path (and --max-minutes).")
@@ -1059,12 +1231,17 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     style = reference.build_style(references or [], prompt, use_llm, work, model)
     if roll_call:
         style["flash"] = True        # asked for on the command line: it wins over the brief
+    if crowd_share is not None:
+        share = min(max(float(crowd_share), 0.0), 0.6)
+        style["crowd_every"] = 0 if share < 0.05 else max(1, int((1 - share) / share + 0.5))
     if not flash:
         style["flash"] = False
     if style["from"] != "defaults":
-        print(f"  style: shots about {style['target']:.2f}s ({style['min_shot']:.2f} to {style['max_shot']:.2f}), "
-              f"crowd every {style['crowd_every']} shot(s), {'a' if style['flash'] else 'no'} roll call, "
-              f"ends on the {style['end_on']}" + (f"; favor {', '.join(style['favor'])}" if style["favor"] else ""))
+        print(f"  style: shots about {style['target']:.2f}s ({style['min_shot']:.2f} to {style['max_shot']:.2f}), cut on "
+              f"{'the beat and snare' if style['on_hits'] else 'the beat'}, crowd about every {style['crowd_every']} "
+              f"shot(s), {'a' if style['flash'] else 'no'} roll call, {style.get('handoffs', 0)} hand-off(s), "
+              f"{'angle runs' if style.get('angle_runs') else 'single shots'}, ends on the {style['end_on']}"
+              + (f"; favor {', '.join(style['favor'])}" if style["favor"] else ""))
 
     cube_path = None
     if log != "none":
@@ -1135,6 +1312,22 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
             print(f"  Claude's labels unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__}); "
                   "every clip is a plain shot")
 
+    if use_llm and tagged_by == "Claude" and style.get("handoffs", 0):
+        cands = handoff_candidates(clips)
+        if cands:
+            frames_h = [stills.grab(c["video"], t, 960, c["cube"]) for c, t in cands]
+            keep_h = [i for i, f in enumerate(frames_h) if f is not None]
+            cands, frames_h = [cands[i] for i in keep_h], [frames_h[i] for i in keep_h]
+            pages_h = [stills.contact_sheet(frames_h[i:i + stills.SHEET_TILES],
+                                            range(i + 1, i + 1 + len(frames_h[i:i + stills.SHEET_TILES])))
+                       for i in range(0, len(frames_h), stills.SHEET_TILES)]
+            try:
+                n = mark_handoffs(cands, handoffs_with_llm(pages_h, len(cands), model))
+                print(f"  host hand-offs: {n} found among {len(cands)} moments with two people on stage or a "
+                      "performer coming on")
+            except Exception as e:
+                print(f"  hand-off check unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__})")
+
     if seed is None:
         seed = int.from_bytes(os.urandom(2), "big")
     print(f"Editing (seed {seed}; run again with --seed {seed} for this exact edit, or without it for a new take)")
@@ -1181,11 +1374,14 @@ def main(argv=None):
                          "fixed beat grid")
     ap.add_argument("--section", choices=["drop", "loudest"], default="drop",
                     help="drop (default): open a bar before the song's first drop; loudest: the loudest stretch")
+    ap.add_argument("--crowd-share", type=float, help="the share of shots that show the audience (0.2 to 0.35 is "
+                    "typical); overrides the brief")
     ap.add_argument("--roll-call", action="store_true", help="always open with the roll call of performers into the "
                     "drop, whatever the references and brief suggest")
     ap.add_argument("--no-flash", action="store_true", help="never do the roll call")
-    ap.add_argument("--reference", action="append", default=[], metavar="VIDEO",
-                    help="a finished edit whose feel to follow (pace, structure, what it shows); repeat for more")
+    ap.add_argument("--reference", action="append", default=[], nargs="+", metavar=("VIDEO", "NOTE"),
+                    help='a finished edit whose feel to follow, optionally with a note on what to take from it, e.g. '
+                         '--reference last.mp4 "use its roll call and hand-offs, ignore its pace"; repeat for more')
     ap.add_argument("--prompt", default="", help='your direction in words, e.g. "worship night: the worship '
                     'leader, hands raised, a full room"')
     ap.add_argument("--seed", type=int, help="repeat an earlier edit exactly (each run prints its seed); by default "
@@ -1205,8 +1401,8 @@ def main(argv=None):
     run(a.inputs, a.song.strip() if not Path(a.song).exists() else a.song, out, a.length, a.start, a.end_card,
         a.cut, a.log, a.exposure, a.max_minutes, not a.no_llm, render_video=not a.no_render, section=a.section,
         flash=not a.no_flash, use_panns=not a.no_panns, seed=a.seed,
-        references=[r.strip() if not Path(r).exists() else r for r in a.reference], prompt=a.prompt,
-        roll_call=a.roll_call)
+        references=[[r[0].strip() if not Path(r[0]).exists() else r[0], *r[1:]] for r in a.reference], prompt=a.prompt,
+        roll_call=a.roll_call, crowd_share=a.crowd_share)
 
 
 def stills_time(value: str) -> float:

@@ -225,6 +225,7 @@ def score_frame(frame) -> dict:
     # sharpness on the full-size frame.
     k = DETECT_LONG / max(h, w)
     faces = find_faces(cv2.resize(frame, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 1 else frame)
+    info["faces"] = len(faces)   # two or more on stage can be a host handing off to a comic
     if faces:
         scale = 1 / k if k < 1 else 1
         x, y, bw, bh = (int(v * scale) for v in faces[0])
@@ -317,7 +318,7 @@ def scan(video: str, cube: str | None, every: float = 1.0) -> list[dict]:
     return rows
 
 
-SCAN_VERSION = 2   # bump when scoring changes, so old caches are ignored
+SCAN_VERSION = 3   # bump when scoring changes, so old caches are ignored
 
 
 def cached_scan(video: str, cube: str | None, every: float, cache_dir: Path, exposure: float = 1.0) -> list[dict]:

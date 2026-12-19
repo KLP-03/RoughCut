@@ -234,6 +234,76 @@ class TalkAndLaughTests(unittest.TestCase):
         self.assertEqual(set(a["laugh"]), {0.0})
 
 
+class HandoffTests(unittest.TestCase):
+    def test_candidates_and_marks(self):
+        two = clip("A")
+        two["rows"][6]["faces"] = 2
+        solo = clip("B")
+        crowd = clip("C", kind="crowd")
+        cands = recap.handoff_candidates([solo, two, crowd])
+        self.assertEqual([(c["name"], t) for c, t in cands], [("A", two["rows"][6]["t"]), ("B", 0.6)])
+        n = recap.mark_handoffs(cands, [{"number": 1, "note": "host hugs the comic"}, {"number": 9, "note": "x"}])
+        self.assertEqual(n, 1)
+        self.assertEqual((two["handoff_t"], two["handoff_note"]), (3.0, "host hugs the comic"))
+        self.assertNotIn("handoff_t", solo)
+
+    def test_place_handoffs(self):
+        kinds = ["stage"] * 30
+        placed = recap.place_handoffs(kinds, available=5)
+        spots = [i for i, k in enumerate(placed) if k == "handoff"]
+        self.assertEqual(len(spots), 2)                                       # about one every dozen shots
+        self.assertTrue(all(0 < i < 29 for i in spots))
+        self.assertEqual(recap.place_handoffs(kinds, available=0), kinds)
+        self.assertEqual(recap.place_handoffs(["stage"] * 60, 9).count("handoff"), recap.MAX_HANDOFFS)
+
+    def test_handoff_shot_contains_the_moment(self):
+        host = clip("H", person="host", duration=12.0)
+        host["handoff_t"], host["handoff_note"] = 8.0, "handshake"
+        others = [clip(f"S{i}", person=f"comic{i}") for i in range(6)]
+        shots = recap.sequence(others + [host], [(i, i + 1) for i in range(6)],
+                               ["stage", "stage", "handoff", "stage", "stage", "stage"])
+        h = shots[2]
+        self.assertEqual((h["clip"], h["kind"], h["note"]), ("H", "handoff", "handshake"))
+        self.assertTrue(h["in"] - 0.25 <= 8.0 <= h["out"] + 0.25)
+
+
+class AngleRunTests(unittest.TestCase):
+    def framed(self, name, person, size, duration=10.0):
+        c = clip(name, person=person, duration=duration)
+        for r in c["rows"]:
+            r.update(face=True, face_h=size, speech=0.9)
+        return c
+
+    def test_same_moment_from_other_angles(self):
+        wide = self.framed("C10", "comic A", 0.10)
+        close = self.framed("C11", "comic A", 0.25)
+        same = self.framed("C12", "comic A", 0.11)                  # same framing as the wide: not another angle
+        far = self.framed("C20", "comic A", 0.30)                   # another moment, later in the show
+        other = self.framed("C13", "comic B", 0.3)
+        fill = [self.framed(f"D{i}", f"comic {i}", 0.15) for i in range(4)]
+        base = [dict(clip=c["name"], video=c["video"], cube=None, kind="stage", person=c["person"], energy=3,
+                     note="", song_start=i, song_end=i + 1, duration=1, **{"in": 0.5}, out=1.5)
+                for i, c in enumerate([wide] + fill)]
+        runs = recap.angle_runs(base, [wide, close, same, far, other] + fill, rng=None)
+        self.assertEqual([s["clip"] for s in runs[:2]], ["C10", "C11"])   # the wide, then the close of the moment
+        self.assertIn("another angle", runs[1]["note"])
+        self.assertEqual(len({s["clip"] for s in runs}), len(runs))        # still each clip once
+
+    def test_after_a_handoff_comes_whoever_was_brought_on(self):
+        host = self.framed("C30", "host", 0.12)
+        comic = self.framed("C31", "new comic", 0.2)
+        fill = [self.framed(f"D{i}", f"comic {i}", 0.15) for i in range(3)]
+        base = [dict(clip=c["name"], video=c["video"], cube=None, kind=k, person=c["person"], energy=3, note="",
+                     song_start=i, song_end=i + 1, duration=1, **{"in": 0.5}, out=1.5)
+                for i, (c, k) in enumerate([(host, "handoff")] + [(f, "stage") for f in fill])]
+        runs = recap.angle_runs(base, [host, comic] + fill, rng=None)
+        self.assertEqual(runs[1]["clip"], "C31")
+
+    def test_runs_and_handoffs_only_when_the_style_asks(self):
+        kinds = ["stage"] * 30
+        self.assertEqual(recap.place_handoffs(kinds, available=5, most=0), kinds)
+
+
 class RollCallTests(unittest.TestCase):
     def test_roll_call(self):
         clips = [clip(f"C{i:02d}", person=f"comic{i}", energy=1 + i % 5) for i in range(20)] + \
@@ -384,27 +454,14 @@ class SequenceTests(unittest.TestCase):
         self.assertIn("crowd", [s["kind"] for s in shots])
         self.assertEqual([s["song_end"] for s in shots[:-1]], [s["song_start"] for s in shots[1:]])
 
-    def test_people_come_back_but_not_too_soon(self):
-        clips = [clip(f"a{i}", person="host", energy=5) for i in range(4)] + [clip(f"b{i}", person=f"c{i}") for i in range(6)]
+    def test_everyone_gets_a_turn_and_repeats_keep_their_distance(self):
+        clips = [clip(f"a{i}", person="host", energy=5) for i in range(4)] + [clip(f"b{i}", person=f"c{i}") for i in range(9)]
         shots = recap.sequence(clips, self.slots(14), ["stage"] * 14)
-        where = [i for i, s in enumerate(shots) if s["person"] == "host"]
-        self.assertGreater(len(where), 1)                                    # a favorite returns...
-        self.assertTrue(all(b - a >= recap.REPEAT_GAP for a, b in zip(where, where[1:])))   # ...but not too soon
-
-    def test_performers_in_the_crowd(self):
-        stage = [clip(f"S{i}", person=f"comic{i}") for i in range(12)]
-        guests = clip("G", kind="crowd", person="table", energy=1)
-        seat = clip("P", kind="crowd", person="comic3 in seat", energy=5)
-        seat["performer"] = "comic3"
-        kinds = ["stage"] * 11 + ["crowd"]
-        shots = recap.sequence(stage + [guests, seat], self.slots(12), kinds)
-        self.assertEqual(shots[-1]["clip"], "G")          # guests win even with less energy: avoid it when possible
-        kinds = ["stage", "stage", "crowd"] + ["stage"] * 8 + ["crowd"]
-        shots = recap.sequence(stage + [seat, guests], self.slots(12), kinds)
-        if "P" in [s["clip"] for s in shots]:            # when it has to be used, keep comic3 far away from it
-            p = [s["clip"] for s in shots].index("P")
-            on_stage = [i for i, s in enumerate(shots) if s["person"] == "comic3"]
-            self.assertTrue(all(abs(i - p) >= recap.PERFORMER_GAP for i in on_stage))
+        people = [s["person"] for s in shots]
+        self.assertEqual(set(people), {"host"} | {f"c{i}" for i in range(9)})   # all ten get in
+        for who in set(people):
+            where = [i for i, p in enumerate(people) if p == who]
+            self.assertTrue(all(b - a >= recap.REPEAT_GAP for a, b in zip(where, where[1:])))
 
     def test_guests_dont_repeat_when_others_will_do(self):
         stage = [clip(f"S{i:02d}", person=f"comic{i}") for i in range(12)]
@@ -534,14 +591,15 @@ class CliTests(unittest.TestCase):
             src.mkdir()
             with mock.patch.object(recap, "run") as run:
                 recap.main([str(src), "--song", "x.mp3", "--start", "1:05", "--reference", "a.mp4",
-                            "--reference", "b.mp4", "--prompt", "worship night"])
+                            "--reference", "b.mp4", "use its roll call", "--prompt", "worship night"])
             args = run.call_args[0]
             self.assertEqual(args[2], Path(d) / "Clips_recap")
             self.assertEqual((args[3], args[4]), (23.0, 65.0))
             self.assertEqual((run.call_args[1]["section"], run.call_args[1]["flash"]), ("drop", True))
-            self.assertEqual(run.call_args[1]["references"], ["a.mp4", "b.mp4"])
+            self.assertEqual(run.call_args[1]["references"], [["a.mp4"], ["b.mp4", "use its roll call"]])
             self.assertEqual(run.call_args[1]["prompt"], "worship night")
             self.assertFalse(run.call_args[1]["roll_call"])
+            self.assertIsNone(run.call_args[1]["crowd_share"])
 
 
 if __name__ == "__main__":

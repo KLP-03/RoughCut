@@ -23,6 +23,9 @@ Those live in the workspace on the T7: `/Volumes/T7 Shield/KLP Workspace` (see i
   seek), so cut test pieces in the VM's home folder and copy them over.
 - Recap mode (`roughcut recap CLIPS --song SONG`, `roughcut/recap.py`) reuses the stills scoring. librosa is an
   optional extra (`pip install -e ".[recap]"`); its tests skip without it. Tests use click tracks, never real songs.
+- Recap mode design rule (from James): general editing rules and techniques live in the code with neutral
+  defaults; anything specific to one project or one editor's taste comes from --prompt and --reference notes
+  through Claude's style brief (reference.py). Don't hard-code one edit's choices as defaults.
 - Keep the existing suite passing: `python -m unittest discover -s tests`
 - New graphics code gets its own tests in `tests/test_graphics.py`. Don't edit existing tests to make them pass.
 - James runs git himself from his Mac Terminal. Claude's shell on his Mac is a Linux VM that can't delete files,

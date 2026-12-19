@@ -78,15 +78,33 @@ class BriefTests(unittest.TestCase):
         style = reference.apply_brief(dict(reference.DEFAULT_STYLE), {
             "crowd_share": 0.6, "open_with_room": False, "roll_call": False, "end_on": "stage",
             "favor": ["hands raised in worship"], "avoid": ["empty seats"], "notes": "warm"})
-        self.assertEqual(style["crowd_every"], 2)                          # capped at 35%: never a ping-pong
+        self.assertEqual(style["crowd_every"], 1)                          # capped at a half
         self.assertFalse(style["open_room"])
         self.assertFalse(style["flash"])
         self.assertEqual(style["end_on"], "stage")
         none = reference.apply_brief(dict(reference.DEFAULT_STYLE), {"crowd_share": 0.0, "end_on": "nonsense"})
-        self.assertEqual(none["crowd_every"], 0)
+        self.assertEqual(none["crowd_every"], 0)                           # no crowd if that's what's asked
         self.assertEqual(none["end_on"], "crowd")
         wild = reference.apply_brief(dict(reference.DEFAULT_STYLE), {"crowd_share": "lots"})
         self.assertEqual(wild["crowd_every"], 3)
+
+    def test_techniques_are_off_unless_asked(self):
+        d = reference.DEFAULT_STYLE
+        self.assertEqual((d["flash"], d["handoffs"], d["angle_runs"]), (False, 0, False))
+        style = reference.apply_brief(dict(d), {"handoffs": 7, "angle_runs": True, "roll_call": True, "cut_on": "beat",
+                                                "notes": "punchy}"})
+        self.assertEqual((style["handoffs"], style["angle_runs"], style["flash"], style["on_hits"]), (3, True, True, False))
+        self.assertEqual(style["notes"], "punchy")
+
+    def test_reference_notes_reach_the_brief(self):
+        with tempfile.TemporaryDirectory() as d:
+            ref = make_edit(Path(d) / "ref.mp4", [0.5, 0.6, 0.5, 0.7])
+            brief = {"crowd_share": 0.25, "open_with_room": True, "roll_call": True, "handoffs": 2, "angle_runs": True,
+                     "cut_on": "beat_and_snare", "end_on": "crowd", "favor": [], "avoid": [], "notes": ""}
+            with mock.patch.object(reference, "brief_with_llm", return_value=brief) as call:
+                style = reference.build_style([[ref, "use its roll call,", "ignore its pace"]], "", True, Path(d))
+            self.assertEqual(call.call_args[0][1][0]["note"], "use its roll call, ignore its pace")
+            self.assertEqual((style["handoffs"], style["angle_runs"]), (2, True))
 
     def test_build_style(self):
         with tempfile.TemporaryDirectory() as d:

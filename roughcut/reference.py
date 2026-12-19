@@ -15,14 +15,18 @@ from pathlib import Path
 import numpy as np
 
 DEFAULT_STYLE = {
+    # pace and rhythm
     "target": 0.8,          # average shot length after the drop, seconds
     "min_shot": 0.3,
     "max_shot": 2.0,
-    "crowd_every": 3,       # a crowd shot after every few stage shots
-    "flash": True,          # the roll call of faces into the drop
+    "on_hits": True,        # cut on the beat and the snare (True) or only on the beat (False)
+    # structure: neutral defaults; a prompt or a reference turns techniques on
+    "crowd_every": 3,       # a crowd shot after about every few stage shots (about a quarter of the edit)
+    "flash": False,         # a roll call of performers' faces into the drop
+    "handoffs": 0,          # host-to-performer hand-offs to place, 0 to 3
+    "angle_runs": False,    # the same moment from two or three framings back to back (wide, medium, close)
     "open_room": True,      # open on the room
     "end_on": "crowd",      # crowd, stage or room
-    "on_hits": True,        # cut on the drum hits (True) or only on the beat (False)
     "favor": [],
     "avoid": [],
     "notes": "",
@@ -115,7 +119,7 @@ def combine(measures: list[dict], style: dict | None = None) -> dict:
     style["target"] = float(np.clip(np.median([x["median"] for x in m]), 0.3, 4.0))
     style["min_shot"] = float(np.clip(min(x["p10"] for x in m) * 0.9, 0.2, style["target"]))
     style["max_shot"] = float(np.clip(max(x["p90"] for x in m) * 1.2, style["target"] * 1.5, 8.0))
-    style["flash"] = any(x["bursts"] for x in m)
+    style["flash"] = any(x["bursts"] for x in m)   # a hint: the brief has the final say
     votes = [x["on_hits"] for x in m if x["on_hits"] is not None]
     style["on_hits"] = (sum(votes) >= len(votes) / 2) if votes else True
     style["from"] = "references"
@@ -134,32 +138,38 @@ def frames(path: str, cuts: list[float], duration: float, most: int = 24) -> lis
 
 
 BRIEF_PROMPT = """You are briefing an automatic editor that cuts event b-roll (a comedy show, a church service, a
-concert, a conference) to music for a short recap video with no dialogue. Its shots are "stage" (performers,
-speakers, worship leaders, bands), "crowd" (the audience) and "room" (the venue, signs, wide shots).
+concert, a conference, a wedding) to music for a short recap video with no dialogue. Its shots are "stage"
+(performers, speakers, worship leaders, bands), "crowd" (the audience) and "room" (the venue, signs, wide shots).
 
 {refs}{prompt}
-Write the style brief as JSON:
-- crowd_share: the share of shots that should show the audience, 0 to 0.35 (reactions land harder when they are
-  earned; a recap that bounces between stage and crowd feels mechanical)
+Write the style brief as JSON. Every technique below is off or neutral unless the references show it or the
+direction asks for it:
+- crowd_share: the share of shots that show the audience, 0 to 0.5
 - open_with_room: whether to open on the venue/room before the people
-- roll_call: whether to open with a fast flash of performers' faces into the first drop
+- roll_call: whether to open with a fast flash of performers' faces (a couple of frames each) into the first drop
+- handoffs: how many host-to-performer hand-offs to include (the host greeting, hugging or handing the mic to the
+  next act), 0 to 3
+- angle_runs: whether to show one moment from two or three framings back to back (wide, then medium, then close on
+  the same person) instead of one shot per moment
+- cut_on: "beat_and_snare" (cuts on the beat and the snare's off-beat accents) or "beat" (on the beat only)
 - end_on: "crowd", "stage" or "room"
-- favor: up to 6 short phrases for moments to favor (for example "hands raised in worship", "big laughs",
-  "the band mid-song", "the host with each comic")
-- avoid: up to 6 short phrases for moments to avoid
+- favor: up to 6 short phrases for moments to favor; avoid: up to 6 for moments to avoid
 - notes: one or two sentences on the feel to aim for
-Base it on what the references actually do and what the direction asks for. When they disagree, the direction wins.
-A reference may close on a logo or end card; the editor adds its own end card, so judge end_on (and everything
-else) by the real shots before it."""
+Base it on what the references actually do, as their notes ask, and what the direction asks for. A reference's
+note says what to take from it and what to leave; when anything disagrees, the direction wins. A reference may
+close on a logo or end card; the editor adds its own end card, so judge it by the real shots before that."""
 
 BRIEF_SCHEMA = {
     "type": "object",
     "properties": {
         "crowd_share": {"type": "number"}, "open_with_room": {"type": "boolean"}, "roll_call": {"type": "boolean"},
+        "handoffs": {"type": "integer"}, "angle_runs": {"type": "boolean"},
+        "cut_on": {"type": "string", "enum": ["beat_and_snare", "beat"]},
         "end_on": {"type": "string", "enum": ["crowd", "stage", "room"]},
         "favor": {"type": "array", "items": {"type": "string"}}, "avoid": {"type": "array", "items": {"type": "string"}},
         "notes": {"type": "string"}},
-    "required": ["crowd_share", "open_with_room", "roll_call", "end_on", "favor", "avoid", "notes"],
+    "required": ["crowd_share", "open_with_room", "roll_call", "handoffs", "angle_runs", "cut_on", "end_on", "favor",
+                 "avoid", "notes"],
     "additionalProperties": False,
 }
 
@@ -181,7 +191,8 @@ def brief_with_llm(sheets, measures: list[dict], prompt: str, model: str | None 
     refs = ""
     if measures:
         refs = "The images are contact sheets of the reference edits, one frame per shot, in order. Measured:\n" + \
-               "".join(f"- {m['file']}: {m['duration']}s, {m['shots']} shots, typical shot {m['median']}s "
+               "".join(f"- {m['file']}" + (f" (the editor's note on it: {m['note']})" if m.get("note") else "")
+                       + f": {m['duration']}s, {m['shots']} shots, typical shot {m['median']}s "
                        f"({m['p10']} to {m['p90']}s), {m['bursts']} fast flash montage(s), cuts "
                        + ("on the music's hits" if m["on_hits"] else "not tied to the music's hits"
                           if m["on_hits"] is not None else "against no usable audio") + "\n" for m in measures)
@@ -199,39 +210,47 @@ def apply_brief(style: dict, brief: dict) -> dict:
     """Fold Claude's brief into the style, keeping every value in a sane range."""
     style = dict(style)
     try:
-        share = float(np.clip(float(brief.get("crowd_share", 0.25)), 0.0, 0.35))   # past a third it reads as a pattern
+        share = float(np.clip(float(brief.get("crowd_share", 0.25)), 0.0, 0.5))
     except (TypeError, ValueError):
         share = 0.25
     style["crowd_every"] = 0 if share < 0.05 else max(1, int((1 - share) / share + 0.5 + 1e-9))
-    if isinstance(brief.get("open_with_room"), bool):
-        style["open_room"] = brief["open_with_room"]
-    if isinstance(brief.get("roll_call"), bool):
-        style["flash"] = brief["roll_call"] if style.get("from") != "references" else (style["flash"] or brief["roll_call"])
+    for key, field in (("open_room", "open_with_room"), ("flash", "roll_call"), ("angle_runs", "angle_runs")):
+        if isinstance(brief.get(field), bool):
+            style[key] = brief[field]
+    try:
+        style["handoffs"] = int(np.clip(int(brief.get("handoffs", style.get("handoffs", 0))), 0, 3))
+    except (TypeError, ValueError):
+        pass
+    if brief.get("cut_on") in ("beat_and_snare", "beat"):
+        style["on_hits"] = brief["cut_on"] == "beat_and_snare"
     if brief.get("end_on") in ("crowd", "stage", "room"):
         style["end_on"] = brief["end_on"]
     style["favor"] = [str(x) for x in brief.get("favor", [])][:6]
     style["avoid"] = [str(x) for x in brief.get("avoid", [])][:6]
-    style["notes"] = str(brief.get("notes", ""))
+    style["notes"] = str(brief.get("notes", "")).strip().rstrip("}").strip()
     style["from"] = style.get("from", "defaults") + " + Claude's brief"
     return style
 
 
-def build_style(references: list[str], prompt: str, use_llm: bool, work: Path, model: str | None = None) -> dict:
-    """Everything above, for a run: measure the references, sheet them, ask Claude for the brief."""
+def build_style(references: list, prompt: str, use_llm: bool, work: Path, model: str | None = None) -> dict:
+    """Everything above, for a run: measure the references, sheet them, ask Claude for the brief. Each reference is a
+    path, or a (path, note) pair whose note says what to take from it ("use its roll call, ignore its pace")."""
     from .stills import contact_sheet
 
     style = dict(DEFAULT_STYLE, prompt=prompt or "")
     measures = []
     sheets = []
     for i, ref in enumerate(references or [], 1):
+        ref, note = (ref, "") if isinstance(ref, (str, Path)) else (ref[0], " ".join(ref[1:]) if len(ref) > 1 else "")
         m = measure(ref)
+        m["note"] = note
         measures.append(m)
         f = frames(ref, m["cuts"], m["duration"])
         if f:
             sheet = contact_sheet(f, range(1, len(f) + 1), cols=8, tile_w=160)
             sheet.save(Path(work) / f"reference_{i:02d}.jpg", quality=85)
             sheets.append(sheet)
-        print(f"  reference {m['file']}: {m['shots']} shots, typical {m['median']}s, "
+        print(f"  reference {m['file']}" + (f" ({note})" if note else "") + f": {m['shots']} shots, typical {m['median']}s, "
               f"{m['bursts']} flash montage(s), cuts {'on' if m['on_hits'] else 'off' if m['on_hits'] is not None else '?'} the hits")
     style = combine(measures, style)
     style["prompt"] = prompt or ""
