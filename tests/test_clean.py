@@ -6,6 +6,7 @@ import numpy as np
 from roughcut.clean import edl
 from roughcut.clean.audio import HOP
 from roughcut.clean.rules import decide
+from roughcut.clean.resolve import plan as resolve_plan, standard_fps
 from roughcut.clean.score import resolve
 from roughcut.clean.words import flatten
 
@@ -171,3 +172,20 @@ class OpeningTests(unittest.TestCase):
         _, lab = labels_for("Hi everyone. My name is James and I run a studio.")
         self.assertEqual(lab["Hi"], ("marker", "opening"))
         self.assertEqual(lab["everyone."][0], "keep")
+
+
+class ResolvePlanTests(unittest.TestCase):
+    def test_pieces_follow_each_other_and_markers_land_on_the_cut_timeline(self):
+        clean = {"keep": [[1.0, 3.0], [5.0, 6.0]],
+                 "markers": [{"time": 2.0, "kind": "like", "text": "", "reason": ""},
+                             {"time": 4.0, "kind": "pause", "text": "", "reason": ""},
+                             {"time": 5.5, "kind": "retake?", "text": "", "reason": ""}]}
+        p = resolve_plan(clean, 24.0, "/x.mov", "x clean")
+        self.assertEqual([(q["src_in"], q["frames"], q["rec"]) for q in p["pieces"]], [(24, 48, 0), (120, 24, 48)])
+        self.assertEqual([(m["piece"], m["offset"], m["color"]) for m in p["markers"]],
+                         [(0, 24, "Yellow"), (1, 0, "Purple"), (1, 12, "Red")])
+
+    def test_phone_frame_rates_snap_to_standard(self):
+        self.assertEqual(standard_fps(23.9975), 24.0)
+        self.assertEqual(standard_fps(29.97), 29.97)
+        self.assertEqual(standard_fps(23.976), 23.976)

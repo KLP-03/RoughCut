@@ -7,6 +7,7 @@ Writes to DIR:
   transcript.json  word-timed transcript (made once; reused on later runs)
   cuts.csv         every cut, shortened pause and marker, with the reason
   clean.json       kept ranges and markers, for building the Resolve timeline
+  resolve_clean_timeline.py  run in Resolve's console to build the cleaned timeline with markers
   scorecard.md     with --key: how the run did against a test recording's answer key
 
 Nothing is uploaded and the video is only read.
@@ -45,7 +46,8 @@ def write_csv(result: dict, path: Path):
 
 
 def run(video: Path, out: Path, pace: str = "teaching", transcript: Path | None = None, terms: str | None = None,
-        model: str = "small", key: Path | None = None) -> dict:
+        model: str = "small", key: Path | None = None, media_path: str | None = None,
+        script_path: str | None = None) -> dict:
     video, out = Path(video).expanduser().resolve(), Path(out).expanduser().resolve()
     if out == video.parent:
         raise SystemExit("Write the output to its own folder, not next to the source video.")
@@ -75,9 +77,15 @@ def run(video: Path, out: Path, pace: str = "teaching", transcript: Path | None 
     (out / "clean.json").write_text(json.dumps({**summary, "source_path": str(video), "keep": result["keep"],
                                                 "markers": result["markers"], "cuts": result["cuts"]}, indent=1))
     write_csv(result, out / "cuts.csv")
+    from ..media import probe
+    from .resolve import write_script
+    fps = probe(str(video)).fps
+    script = write_script({"keep": result["keep"], "markers": result["markers"]}, fps, media_path or str(video), out,
+                          script_path)
     print(f"\n{video.name}: {dur:.0f}s -> {dur - removed:.0f}s. {len(cuts)} cuts, {len(shorts)} pauses shortened, "
           f"{len(result['markers'])} markers to review.")
     print(f"  Cut list: {out / 'cuts.csv'}")
+    print(f"  Resolve: Workspace > Console > Py3, then\n    exec(open(\"{script_path or script}\").read())")
     if key:
         from .score import score, to_markdown
         sc = score(json.loads(Path(key).read_text()), words, {**result, "duration": dur}, rms, PACE[pace])
@@ -98,9 +106,11 @@ def main(argv=None):
     ap.add_argument("--terms", help="names and terms to help spelling, e.g. 'Kingdom Lens Productions, DaVinci Resolve'")
     ap.add_argument("--model", default="small")
     ap.add_argument("--key", help="answer key JSON for a test recording; writes scorecard.md")
+    ap.add_argument("--media-path", help=argparse.SUPPRESS)    # source path as Resolve sees it, if different
+    ap.add_argument("--script-path", help=argparse.SUPPRESS)   # script path as Resolve sees it, if different
     a = ap.parse_args(argv)
     run(Path(a.video), Path(a.out), a.pace, Path(a.transcript) if a.transcript else None, a.terms, a.model,
-        Path(a.key) if a.key else None)
+        Path(a.key) if a.key else None, a.media_path, a.script_path)
 
 
 if __name__ == "__main__":
