@@ -8,11 +8,19 @@ What it does, in order:
    and fades out.
 2. Scores every clip the way the stills finder does (sharp faces, open eyes, exposure), about two frames a second,
    and converts Sony S-Log3 to normal color. Clips longer than --max-minutes (5) are skipped as full recordings.
-3. Claude looks at one frame from each clip and labels it: who is in it (so one comic doesn't take over), whether it
-   is the stage, the crowd or the room, and how much energy it has. Without Claude every clip is a plain shot.
+3. Listens to every clip's own audio for speech and laughter (with the PANNS model from comedy mode, or by loudness
+   without it), so stage shots come from stretches where the comic is talking and crowd shots from real laughs.
+   Claude looks at one frame from each clip (its biggest laugh, when there is one) and labels it: who is in it,
+   whether it is the stage, the crowd or the room, how lively it is, and for crowd shots whether people are visibly
+   engaged (laughing, cheering, hands raised in worship), which performer is sitting in it, and how full the room
+   looks. Crowd shots where nobody is engaged are left out; ones with a performer in the seats are only used when
+   needed, far from that performer's stage shots, so the house looks full of guests.
+   With --reference (one or more finished edits) and --prompt (your direction in words), the pace is measured from
+   the references and Claude writes a style brief that steers all of the above (see reference.py).
 4. Builds the edit the way an editor would: the room during the lead-in, a quick roll call of the comics (a couple
    of frames each) rising into the drop, then shots cut on the drum hits with lengths that vary around 0.8 seconds,
-   comics with a crowd reaction every few shots, favorites allowed back but never within a few shots, each clip used
+   comics with a crowd reaction every few shots, each reaction right after a stage shot that ends on a punchline
+   or a big gesture, favorites allowed back but never within a few shots, each clip used
    once, and the biggest crowd laugh last. Each shot uses the stretch of its clip with the most action that stays
    sharp.
 5. Renders a vertical preview (no dialogue, just the song) with the end card, and writes recap.json and README.md.
@@ -34,11 +42,19 @@ FPS = 24000 / 1001
 SHOT_SECONDS = 1.1          # target shot length for the fixed --cut modes; the nearest whole number of beats is used
 TARGET_SHOT = 0.8           # --cut auto: shots average about this long, cut on the drum hits
 MIN_SHOT, MAX_SHOT = 0.3, 2.0
+FINAL_SHOT = 0.9            # the closing shot (the crowd laugh before the end card) holds at least this long
 LEAD_BEATS = 5              # beats of lead-in before the drop: room shots, then the roll call
 FLASH_BEATS = 2             # the roll call's length, ending on the drop
 FLASH_FRAMES = 2            # frames per face in the roll call
 REPEAT_GAP = 4              # the same person can come back, but not within this many shots
 MOVE_WEIGHT = 0.5           # how much a shot gains for the person moving (gestures, dancing), on a log scale
+TALK_MIN = 0.3              # a stage shot needs the performer speaking or singing at least this much (0 to 1)
+PERFORMER_GAP = 8           # a performer seen in the crowd stays at least this many shots from their stage shots
+PERFORMER_PENALTY = 4.0     # ...and such crowd shots are only used when there aren't enough others
+VARIETY = 0.35              # random nudge to each choice, so two runs (or two events) don't cut the same way
+EDGE_BONUS = 1.5            # "arrive late, leave early": a shot gains when its action is already going as it
+                            # starts and still going as it ends
+AUDIO_HOP = 0.5             # seconds between audio scores
 EDGE = 0.3                  # seconds skipped at the start and end of every clip (camera start/stop wobble)
 CROWD_EVERY = 3             # a crowd reaction after every few stage shots, when there are crowd clips
 
@@ -148,23 +164,35 @@ def plan_section(song: dict, length: float, start: float | None = None, mode: st
     return s0, s0
 
 
-def hit_cuts(song: dict, start: float, end: float, target: float = TARGET_SHOT) -> list[float]:
+def hit_cuts(song: dict, start: float, end: float, target: float | None = None, rng=None,
+             style: dict | None = None) -> list[float]:
     """Cut points between start and end, each on a drum hit: from each cut, the next one is the hit that best balances
     how hard it hits against how close the shot comes to the target length. On-beat hits get a small bonus, so the
     edit locks to the groove but still catches the off-beat snares and hi-hats. Shot lengths vary naturally."""
+    style = style or {}
+    target = target or style.get("target", TARGET_SHOT)
+    lo, hi = style.get("min_shot", MIN_SHOT), style.get("max_shot", MAX_SHOT)
     beats = np.asarray(song["beats"])
-    hits = [(t, w) for t, w in song["hits"] if start < t < end]
+    if style.get("on_hits", True):
+        hits = [(t, w) for t, w in song["hits"] if start < t < end]
+    else:   # the references cut on the beat, not on every hit
+        hits = [(float(b), 1.0) for b in beats if start < b < end]
     cuts, t = [], start
     while True:
-        cands = [(h, w) for h, w in hits if t + MIN_SHOT <= h <= t + MAX_SHOT and h <= end - MIN_SHOT]
+        cands = [(h, w) for h, w in hits if t + lo <= h <= t + hi and h <= end - lo]
         if not cands:
             break
+        # each shot aims a little shorter or longer than the target (a held beat here, a quick pair there)
+        aim = target * (float(rng.uniform(0.7, 1.45)) if rng is not None else 1.0)
+
         def value(c):
             h, w = c
             on_beat = len(beats) and float(np.min(np.abs(beats - h))) < 0.04
-            return w + (0.25 if on_beat else 0.0) - 1.1 * abs((h - t) - target) / target
+            return w + (0.25 if on_beat else 0.0) - 1.1 * abs((h - t) - aim) / aim
         t = max(cands, key=value)[0]
         cuts.append(round(t, 4))
+    while cuts and end - cuts[-1] < max(FINAL_SHOT, lo):   # don't let the closing shot flash by
+        cuts.pop()
     return cuts
 
 
@@ -197,15 +225,24 @@ def cut_grid(beats, start: float, length: float, per_shot: int, opener_bars: int
 
 # ---- the clips ---------------------------------------------------------------------------------------------------
 
-def best_window(rows: list[dict], clip_len: float, need: float, avoid=()) -> tuple[float, float] | None:
-    """The start of the best-scoring stretch of `need` seconds in a clip (from its scan rows), and its mean score.
-    `avoid` lists stretches already used. None if nothing fits."""
+def best_window(rows: list[dict], clip_len: float, need: float, avoid=(), mode: str = "stage") -> tuple[float, float] | None:
+    """The start of the best stretch of `need` seconds in a clip (from its scan rows), and its value. `avoid` lists
+    stretches already used. None if nothing fits.
+
+    Every stretch is judged on staying sharp and steady, plus action (the person moving). Then by what it's for:
+    stage: the performer must be speaking or singing, or it scores far lower; punch: a stage shot a crowd reaction
+    follows, so it gains for ending as a reaction starts (the line lands) or on a big gesture; crowd: whether the
+    faces are engaged is Claude's call (laughing, cheering, hands raised in worship...); a reaction the audio can
+    hear (laughter, applause) is a bonus, never a requirement, since a room in prayer is silent.
+
+    Arrive late, leave early: a shot gains when its action is already under way as it starts and still going as it
+    ends, so a laugh never visibly starts or dies on screen and a gesture is caught mid-flow."""
     lo, hi = EDGE, clip_len - EDGE - need
     if hi < lo:
         return None
     pts = sorted(rows, key=lambda r: r["t"])
     if not pts:
-        return (lo, -99.0)
+        return (lo, -99.0) if not avoid else None
     best = None
     for start in np.arange(lo, hi + 1e-6, 0.25):
         if any(start < b + 0.5 and start + need > a - 0.5 for a, b in avoid):
@@ -217,6 +254,29 @@ def best_window(rows: list[dict], clip_len: float, need: float, avoid=()) -> tup
         move = float(np.mean([r.get("move", 0.0) for r in near]))
         # sharp and steady first, then action: someone gesturing or dancing beats someone standing at the mic
         s = float(np.mean(inside)) - 0.3 * float(np.std(inside)) + MOVE_WEIGHT * math.log1p(move)
+        talk = float(np.mean([r.get("speech", 1.0) for r in near]))
+        if mode in ("stage", "punch"):
+            s += 1.5 * talk - (4.0 if talk < TALK_MIN else 0.0)
+        if mode == "punch":
+            end = start + need
+            landing = [r.get("laugh", 0.0) for r in pts if end - 0.5 <= r["t"] <= end + 1.0]
+            peak_move = max((r.get("move", 0.0) for r in near), default=0.0)
+            s += 3.0 * (max(landing) if landing else 0.0) + 0.4 * math.log1p(peak_move)
+        end = start + need
+        before = [r for r in pts if start - 0.75 <= r["t"] < start + 0.1]
+        after = [r for r in pts if end - 0.1 < r["t"] <= end + 0.75]
+        if mode == "crowd":
+            s += 3.0 * float(np.mean([r.get("laugh", 0.0) for r in near]))
+            # in after the laugh has started, out before it fades
+            s += EDGE_BONUS * 2 * min(max((r.get("laugh", 0.0) for r in before), default=0.0),
+                                      max((r.get("laugh", 0.0) for r in after), default=0.0))
+        elif mode in ("stage", "punch"):
+            # in on the action: already moving and talking as the shot starts; out before it stops (a punch shot's
+            # out point is handled by the landing above, the reaction takes over)
+            going_in = min(max((r.get("move", 0.0) for r in before), default=0.0) / 10.0, 1.0)
+            going_in *= max((r.get("speech", 1.0) for r in before), default=1.0)
+            going_out = 1.0 if mode == "punch" else min(max((r.get("move", 0.0) for r in after), default=0.0) / 10.0, 1.0)
+            s += EDGE_BONUS * 0.5 * (going_in + going_out)
         if best is None or s > best[1]:
             best = (round(float(start), 3), round(s, 3))
     if best is None and not avoid:
@@ -224,16 +284,135 @@ def best_window(rows: list[dict], clip_len: float, need: float, avoid=()) -> tup
     return best
 
 
-TAG_PROMPT = """You are editing a fast recap video of an event (a comedy show, a church service, a concert) cut to
-music, with no dialogue. The {pages} contact sheet(s) show one frame from each of {k} clips, numbered 1 to {k}.
+# ---- what each clip sounds like ----------------------------------------------------------------------------------
+
+_TAGGER = []
+
+
+def _panns_tagger():
+    """The PANNS audio tagger from comedy mode, loaded once. Raises ImportError without the comedy extra."""
+    if not _TAGGER:
+        from . import laughs
+
+        checkpoint = laughs.ensure_panns_files()
+        from panns_inference import AudioTagging, labels
+
+        with laughs._old_checkpoints_allowed():
+            tagger = AudioTagging(checkpoint_path=str(checkpoint), device="cpu")
+        names = [n.lower() for n in labels]
+        # "performing": talking or singing, so a preacher, a host, a comic and a singer all count
+        speech = [names.index(n) for n in ("speech", "male speech, man speaking", "female speech, woman speaking",
+                                           "conversation", "narration, monologue", "singing", "male singing",
+                                           "female singing", "rapping", "choir") if n in names]
+        _TAGGER.append((tagger, speech, laughs.label_indices(list(labels))))
+    return _TAGGER[0]
+
+
+def panns_audio(audio: np.ndarray, rate: int) -> dict:
+    """Speech and laughter, 0 to 1, about every AUDIO_HOP seconds."""
+    from . import laughs
+
+    tagger, speech_cols, laugh_idx = _panns_tagger()
+    starts, times = laughs.windows(len(audio), rate, 1.0, AUDIO_HOP)
+    w = rate
+    cols, weights = list(laugh_idx), np.array(list(laugh_idx.values()), dtype=np.float32)
+    speech, laugh = [], []
+    for k in range(0, len(starts), 32):
+        chunk = np.stack([np.pad(audio[a:a + w], (0, max(0, w - len(audio[a:a + w])))) for a in starts[k:k + 32]])
+        probs, _ = tagger.inference(chunk)
+        probs = np.asarray(probs)
+        speech += list(probs[:, speech_cols].max(axis=1)) if speech_cols else [0.0] * len(chunk)
+        laugh += list((probs[:, cols] * weights).max(axis=1))
+    return {"t": [round(float(t), 3) for t in times], "speech": [round(float(x), 3) for x in speech],
+            "laugh": [round(float(x), 3) for x in laugh], "by": "PANNS"}
+
+
+def loudness_audio(audio: np.ndarray, rate: int) -> dict:
+    """Without PANNS: the comic's mic is the loudest steady thing in a stage clip, so loudness against the clip's
+    own quiet floor stands in for speech. Laughter can't be told apart this way, so it scores 0."""
+    from . import laughs
+
+    starts, times = laughs.windows(len(audio), rate, 1.0, AUDIO_HOP)
+    rms = np.array([np.sqrt(np.mean(np.square(audio[a:a + rate])) + 1e-12) for a in starts]) if len(starts) else []
+    db = 20 * np.log10(np.asarray(rms) + 1e-12)
+    lo, hi = (np.percentile(db, 20), np.percentile(db, 90)) if len(db) else (0, 1)
+    speech = np.clip((db - lo) / max(hi - lo, 3.0), 0, 1) if len(db) else []
+    return {"t": [round(float(t), 3) for t in times], "speech": [round(float(x), 3) for x in speech],
+            "laugh": [0.0] * len(times), "by": "loudness"}
+
+
+AUDIO_VERSION = 1
+
+
+def clip_audio(video: str, cache_dir: Path, use_panns: bool = True) -> dict:
+    """Speech and laughter through a clip, saved next to the scan cache so reruns skip it."""
+    import os
+
+    from .transcribe import load_audio
+
+    st = os.stat(video)
+    key = {"v": AUDIO_VERSION, "size": st.st_size, "mtime": round(st.st_mtime), "panns": bool(use_panns)}
+    path = Path(cache_dir) / f"{Path(video).name}.audio.json"
+    try:
+        saved = json.loads(path.read_text())
+        if saved.get("key") == key:
+            return saved["audio"]
+    except (OSError, ValueError):
+        pass
+    result = {"t": [], "speech": [], "laugh": [], "by": "none"}
+    try:
+        rate = 32000 if use_panns else 16000
+        audio = load_audio(video, sample_rate=rate)
+    except (SystemExit, Exception):   # a clip with no sound: nothing to score, and that's remembered too
+        audio = None
+    if audio is None:
+        pass
+    elif use_panns:
+        try:
+            result = panns_audio(audio, rate)
+        except Exception:
+            result = None
+    if audio is not None and (not use_panns or result is None):
+        if use_panns:
+            audio = audio[::2]
+        result = loudness_audio(audio, 16000)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": key, "audio": result}))
+    except OSError:
+        pass
+    return result
+
+
+def attach_audio(rows: list[dict], audio: dict) -> None:
+    """Give every scan row the speech and laughter at its moment."""
+    t = np.asarray(audio.get("t", []), float)
+    for r in rows:
+        if len(t):
+            i = int(np.argmin(np.abs(t - r["t"])))
+            r["speech"], r["laugh"] = audio["speech"][i], audio["laugh"][i]
+        else:
+            r.setdefault("speech", 1.0)   # no audio at all: don't hold it against the clip
+            r.setdefault("laugh", 0.0)
+
+
+TAG_PROMPT = """You are editing a fast recap video of an event (a comedy show, a church service, a concert, a
+conference) cut to music, with no dialogue. The {pages} contact sheet(s) show one frame from each of {k} clips, numbered 1 to {k}.
 Each tile shows the whole frame with a close-up of the main face underneath (blank when no face was found).
 
 For every clip give:
-- kind: "stage" (a performer or speaker), "crowd" (the audience, reactions, laughing), "room" (the venue, the
+- kind: "stage" (a performer, speaker, preacher, singer or band), "crowd" (the audience), "room" (the venue, the
   sign, a wide establishing shot with no clear subject) or "other" (unusable: blurred, dark, floor, a mistake)
 - person: for stage clips, a short label for who it is (same person in the same clothes = the same label, across
   clips); for crowd clips, a label for the people in it; "" for room and other
 - energy: 1 to 5, how lively the moment looks (big gestures, laughing, a packed room = high)
+- engaged: for crowd clips, true only if faces are clearly, visibly engaged in the moment, in whatever way fits
+  the event: laughing, grinning big, cheering, clapping, dancing, singing along, hands raised, eyes closed in worship
+  or prayer (not just sitting and watching, looking at a phone or looking away)
+- performer: for crowd clips, the person label of a performer from the stage clips who is sitting in this crowd
+  shot (same face, same clothes, use the exact same label you gave their stage clips), or "" if none; the recap
+  should look like a room full of guests, not performers watching each other
+- full: for crowd and room clips, 1 to 5, how packed the room looks
 - note: a few words on what it shows"""
 
 TAG_SCHEMA = {
@@ -242,13 +421,32 @@ TAG_SCHEMA = {
         "type": "object",
         "properties": {"number": {"type": "integer"},
                        "kind": {"type": "string", "enum": ["stage", "crowd", "room", "other"]},
-                       "person": {"type": "string"}, "energy": {"type": "integer"}, "note": {"type": "string"}},
-        "required": ["number", "kind", "person", "energy", "note"], "additionalProperties": False}}},
+                       "person": {"type": "string"}, "energy": {"type": "integer"},
+                       "engaged": {"type": "boolean"}, "performer": {"type": "string"},
+                       "full": {"type": "integer"}, "note": {"type": "string"}},
+        "required": ["number", "kind", "person", "energy", "engaged", "performer", "full", "note"],
+        "additionalProperties": False}}},
     "required": ["clips"], "additionalProperties": False,
 }
 
 
-def tag_with_llm(pages, k: int, model: str | None = None) -> list[dict]:
+def direction_text(style: dict | None) -> str:
+    """The editor's direction and the style brief, as a paragraph for Claude's clip labels."""
+    if not style:
+        return ""
+    parts = []
+    if style.get("prompt"):
+        parts.append(f"The editor's direction for this recap: {style['prompt'].strip()}")
+    if style.get("favor"):
+        parts.append("Rate energy higher for: " + "; ".join(style["favor"]) + ".")
+    if style.get("avoid"):
+        parts.append("Rate energy lower, or mark as other, for: " + "; ".join(style["avoid"]) + ".")
+    if style.get("notes"):
+        parts.append(f"The feel to aim for: {style['notes']}")
+    return ("\n\n" + "\n".join(parts)) if parts else ""
+
+
+def tag_with_llm(pages, k: int, model: str | None = None, style: dict | None = None) -> list[dict]:
     import base64
     import io
 
@@ -262,7 +460,7 @@ def tag_with_llm(pages, k: int, model: str | None = None) -> list[dict]:
         sheet.save(buf, "JPEG", quality=85)
         content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                     "data": base64.b64encode(buf.getvalue()).decode()}})
-    content.append({"type": "text", "text": TAG_PROMPT.format(k=k, pages=len(pages))})
+    content.append({"type": "text", "text": TAG_PROMPT.format(k=k, pages=len(pages)) + direction_text(style)})
     msg = anthropic.Anthropic().messages.create(
         model=model or DEFAULT_MODEL, max_tokens=16000,
         output_config={"format": {"type": "json_schema", "schema": TAG_SCHEMA}},
@@ -288,21 +486,33 @@ def apply_tags(clips: list[dict], tags: list[dict]) -> None:
             except (TypeError, ValueError):
                 c["energy"] = 3
             c["note"] = str(t.get("note", ""))
+            c["engaged"] = bool(t.get("engaged", t.get("laughing", c["kind"] != "crowd")))
+            p = t.get("performer", "")
+            c["performer"] = ("performer" if p is True else str(p or "").strip()) if c["kind"] == "crowd" else ""
+            try:
+                c["full"] = min(5, max(1, int(t.get("full", 3))))
+            except (TypeError, ValueError):
+                c["full"] = 3
+            if c["kind"] == "crowd" and not c["engaged"]:
+                c["kind"] = "other"   # nobody visibly engaged: keep it out of the recap
+                c["note"] = (c["note"] + "; left out: nobody visibly engaged").strip("; ")
 
 
 # ---- the edit ----------------------------------------------------------------------------------------------------
 
-def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1) -> list[str]:
+def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1, crowd_every: int = CROWD_EVERY,
+               end_on: str = "crowd") -> list[str]:
     """What each shot should be: the room first (`rooms` shots) if there are room shots, a crowd reaction after
-    every few stage shots, and the crowd laughing to finish (or a stage shot when there's no crowd footage)."""
+    every few stage shots, and how it ends (the crowd by default; the style can say stage or room)."""
     kinds = []
     run = 0
     for i in range(n):
         if i < rooms and has_room:
             kinds.append("room")
         elif i == n - 1:
-            kinds.append("crowd" if has_crowd else "stage")
-        elif has_crowd and run >= CROWD_EVERY:
+            kinds.append("crowd" if end_on == "crowd" and has_crowd else
+                         "room" if end_on == "room" and has_room else "stage")
+        elif has_crowd and crowd_every and run >= crowd_every:
             kinds.append("crowd")
             run = 0
         else:
@@ -311,39 +521,96 @@ def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1) -> list[
     return kinds
 
 
-def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[str] | None = None) -> list[dict]:
+def limit_crowd(kinds: list[str], available: int) -> list[str]:
+    """Only as many crowd slots as there are good crowd laughs (each laugh is used once). The ones kept are spread
+    evenly and always include the closing laugh; the rest become stage shots."""
+    kinds = list(kinds)
+    crowd = [i for i, k in enumerate(kinds) if k == "crowd"]
+    if len(crowd) <= available:
+        return kinds
+    keep = set()
+    if available:
+        keep.add(crowd[-1])
+        rest = crowd[:-1]
+        for j in range(available - 1):
+            keep.add(rest[round((j + 0.5) * len(rest) / (available - 1) - 0.5)])
+    for i in crowd:
+        if i not in keep:
+            kinds[i] = "stage"
+    return kinds
+
+
+def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[str] | None = None,
+             rng=None, style: dict | None = None) -> list[dict]:
     """Choose a clip for every slot. Each clip is used once (until clips run out); a person can come back but not
     within REPEAT_GAP shots, and less-used people come first; more energy, action and sharpness win; the closing
     shot is chosen first so the best one is saved for it."""
     usable = [c for c in clips if c.get("kind", "stage") != "other"] or list(clips)
     has = {k: any(c.get("kind", "stage") == k for c in usable) for k in ("room", "crowd")}
     rooms = 2 if sum(c.get("kind") == "room" for c in usable) >= 2 and len(slots) > 8 else 1
-    kinds = kinds or slot_kinds(len(slots), has["room"], has["crowd"], rooms)
+    st = style or {}
+    kinds = list(kinds or slot_kinds(len(slots), has["room"] and st.get("open_room", True), has["crowd"], rooms,
+                                     st.get("crowd_every", CROWD_EVERY), st.get("end_on", "crowd")))
+    kinds = limit_crowd(kinds, sum(c.get("kind") == "crowd" for c in usable))
     used_ranges, uses = {}, {}
 
-    def value(c, need, reuse):
+    def mode_for(c, idx):
+        kind = c.get("kind", "stage")
+        if kind == "stage" and idx + 1 < len(kinds) and kinds[idx + 1] == "crowd":
+            return "punch"
+        return kind
+
+    def value(c, need, reuse, idx):
+        mode = mode_for(c, idx)
         if c["name"] in used_ranges:
-            if not reuse:
+            if not reuse or c.get("kind") == "crowd":   # a laugh shown twice reads as the same people twice
                 return None
-            w = best_window(c["rows"], c["duration"], need, used_ranges[c["name"]])
+            w = best_window(c["rows"], c["duration"], need, used_ranges[c["name"]], mode)
             penalty = 3.0 * len(used_ranges[c["name"]])
         else:
-            key = round(need, 2)
+            key = (round(need, 2), mode)
             if key not in c["windows"]:
-                c["windows"][key] = best_window(c["rows"], c["duration"], need)
+                c["windows"][key] = best_window(c["rows"], c["duration"], need, (), mode)
             w, penalty = c["windows"][key], 0.0
         if w is None:
             return None
-        return w, 0.6 * c.get("energy", 3) + w[1] - 0.8 * uses.get(c.get("person") or c["name"], 0) - penalty
+        full = 0.3 * c.get("full", 3) if c.get("kind") in ("crowd", "room") else 0.0
+        if c.get("performer"):
+            penalty += PERFORMER_PENALTY   # a performer in the seats: only when there's nothing better
+        noise = rng.normal(0, VARIETY) if rng is not None else 0.0
+        return w, (0.6 * c.get("energy", 3) + w[1] + full - 0.8 * uses.get(c.get("person") or c["name"], 0)
+                   - penalty + noise)
 
-    # the closing shot first, so the best stage moment is saved for it
-    order = [len(slots) - 1] + list(range(len(slots) - 1))
+    def clash(c, idx):
+        """True if putting c here shows someone too soon: the same person within REPEAT_GAP shots, or a performer
+        who also sits in a crowd shot within PERFORMER_GAP shots of their stage shot."""
+        who = c.get("person") or c["name"]
+        perf = c.get("performer") or ""
+        for j in range(max(0, idx - PERFORMER_GAP + 1), min(len(slots), idx + PERFORMER_GAP)):
+            o = chosen[j]
+            if j == idx or not o:
+                continue
+            oc = o["clip"]
+            o_who = oc.get("person") or oc["name"]
+            if abs(j - idx) < REPEAT_GAP and o_who == who:
+                return True
+            if perf and oc.get("kind", "stage") == "stage" and o_who == perf:
+                return True
+            if oc.get("performer") and c.get("kind", "stage") == "stage" and oc["performer"] == who:
+                return True
+        return False
+
+
+    # the closing shot first so the best is saved for it, then the shots that set up a reaction (they need a moment
+    # that lands), then the reactions, then everything else in order
+    n = len(slots)
+    setups = [i for i in range(n - 1) if kinds[i] != "crowd" and kinds[i + 1] == "crowd"]
+    reactions = [i for i in range(n - 1) if kinds[i] == "crowd"]
+    order = [n - 1] + setups + reactions + [i for i in range(n - 1) if i not in setups and i not in reactions]
     chosen = [None] * len(slots)
     for idx in order:
         a, b = slots[idx]
         need = b - a
-        near = [chosen[j] for j in range(max(0, idx - REPEAT_GAP + 1), min(len(slots), idx + REPEAT_GAP))
-                if j != idx and chosen[j]]
         best = None
         # keep the repeat gap if at all possible; within that, fresh clips before a new stretch of a used clip, and
         # the kind this slot wants before any kind
@@ -353,10 +620,9 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
                     for c in usable:
                         if want_kind and c.get("kind", "stage") != want_kind:
                             continue
-                        who = c.get("person") or c["name"]
-                        if strict and any((o["clip"].get("person") or o["clip"]["name"]) == who for o in near):
+                        if strict and clash(c, idx):
                             continue
-                        v = value(c, need, reuse)
+                        v = value(c, need, reuse, idx)
                         if v and (best is None or v[1] > best[2]):
                             best = (c, v[0], v[1])
                     if best:
@@ -383,7 +649,12 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
                 shots[-1]["out"] = round(shots[-1]["in"] + shots[-1]["duration"], 3)
             continue
         c = ch["clip"]
-        shots.append({"slot": idx, "song_start": round(a, 3), "song_end": round(b, 3), "duration": round(b - a, 3),
+        near = [r for r in c.get("rows", []) if ch["in"] - 0.25 <= r["t"] <= ch["in"] + (b - a) + 0.25]
+        talk = round(float(np.mean([r.get("speech", 0.0) for r in near])), 2) if near else None
+        laugh_after = max((r.get("laugh", 0.0) for r in c.get("rows", [])
+                           if ch["in"] + (b - a) - 0.5 <= r["t"] <= ch["in"] + (b - a) + 1.0), default=0.0)
+        shots.append({"talking": talk, "laugh_at_end": round(float(laugh_after), 2),
+                      "slot": idx, "song_start": round(a, 3), "song_end": round(b, 3), "duration": round(b - a, 3),
                       "clip": c["name"], "video": c["video"], "in": ch["in"], "out": round(ch["in"] + b - a, 3),
                       "kind": c.get("kind", "stage"), "person": c.get("person", ""), "energy": c.get("energy", 3),
                       "note": c.get("note", ""), "cube": c.get("cube")})
@@ -423,7 +694,7 @@ def roll_call(clips: list[dict], start: float, end: float, frames: int = FLASH_F
 
 
 def build_edit(clips: list[dict], song: dict, s0: float, drop: float, length: float, cut: str = "auto",
-               flash: bool = True) -> list[dict]:
+               flash: bool = True, rng=None, style: dict | None = None) -> list[dict]:
     """The whole edit, in song time from s0 for `length` seconds. With --cut auto and a lead-in before the drop:
     room shots, then the roll call ending on the drop, then shots cut on the drum hits. The fixed --cut modes cut on
     the beat grid instead."""
@@ -432,9 +703,11 @@ def build_edit(clips: list[dict], song: dict, s0: float, drop: float, length: fl
     beat_len = float(np.median(np.diff(beats))) if len(beats) > 1 else 0.5
     if cut != "auto":
         slots = cut_grid(beats, s0, length, beats_per_shot(beat_len, cut))
-        return sequence(clips, slots)
+        return sequence(clips, slots, rng=rng, style=style)
+    st = style or {}
+    flash = flash and st.get("flash", True)
     usable = [c for c in clips if c.get("kind", "stage") != "other"] or list(clips)
-    has_room = any(c.get("kind") == "room" for c in usable)
+    has_room = any(c.get("kind") == "room" for c in usable) and st.get("open_room", True)
     has_crowd = any(c.get("kind") == "crowd" for c in usable)
     lead_slots, lead_kinds, flash_shots = [], [], []
     if drop - s0 >= 2 * beat_len:
@@ -449,15 +722,17 @@ def build_edit(clips: list[dict], song: dict, s0: float, drop: float, length: fl
         marks = [s0] + ([min((b for b in beats if s0 < b < flash_start), key=lambda b: abs(b - (s0 + flash_start) / 2))]
                         if rooms == 2 and any(s0 < b < flash_start for b in beats) else []) + [flash_start]
         lead_slots = list(zip(marks, marks[1:]))
-        lead_kinds = ["room" if has_room else "stage"] * len(lead_slots)
+        has_any_room = any(c.get("kind") == "room" for c in usable)
+        lead_kinds = ["room" if has_any_room and st.get("open_room", True) else "stage"] * len(lead_slots)
         main_start = drop
     else:
         main_start = s0
-    cuts = hit_cuts(song, main_start, end)
+    cuts = hit_cuts(song, main_start, end, rng=rng, style=st)
     marks = [main_start] + cuts + [end]
     main_slots = list(zip(marks, marks[1:]))
-    main_kinds = slot_kinds(len(main_slots), has_room and not lead_slots, has_crowd)
-    shots = sequence(clips, lead_slots + main_slots, lead_kinds + main_kinds)
+    main_kinds = slot_kinds(len(main_slots), has_room and not lead_slots, has_crowd, 1,
+                            st.get("crowd_every", CROWD_EVERY), st.get("end_on", "crowd"))
+    shots = sequence(clips, lead_slots + main_slots, lead_kinds + main_kinds, rng=rng, style=st)
     return sorted(shots + flash_shots, key=lambda x: x["song_start"])
 
 
@@ -513,18 +788,24 @@ def write_readme(out: Path, info: dict, shots: list[dict]) -> None:
              + ("cut on the drum hits)" if info["cut"] == "auto" else f"cut every {info['cut']})"),
              f"- {len(shots)} shots from {info['clips_used']} of {info['clips_total']} clips"
              + (f", then the end card ({info['end_card_len']:.1f}s)" if info.get("end_card") else ""),
-             f"- Labels by {info['tagged_by']}", "", "| # | song | clip | in | length | kind | who | note |",
-             "|---|---|---|---|---|---|---|---|"]
+             f"- Labels by {info['tagged_by']}; talking and reactions heard by {info.get('audio_by', 'n/a')}; "
+             f"seed {info.get('seed')} (use --seed {info.get('seed')} to repeat this edit)",
+             f"- Style from {info.get('style', {}).get('from', 'defaults')}"
+             + (f"; direction: {info['prompt']}" if info.get("prompt") else "")
+             + (f"; notes: {info['style']['notes']}" if info.get("style", {}).get("notes") else ""), "", "| # | song | clip | in | length | kind | who | talking | reaction after | note |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for i, s in enumerate(shots, 1):
         lines.append(f"| {i} | {s['song_start']:.2f} | {s['clip']} | {s['in']:.2f} | {s['duration']:.2f} | "
-                     f"{s['kind']} | {s['person']} | {s['note']} |")
+                     f"{s['kind']} | {s['person']} | {s.get('talking', '')} | {s.get('laugh_at_end', '')} | "
+                     f"{s['note']} |")
     (out / "README.md").write_text("\n".join(lines) + "\n")
 
 
 def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None = None, end_card: str | None = None,
         cut: str = "auto", log: str = "auto", exposure: float = 1.0, max_minutes: float = 5.0, use_llm: bool = True,
         model: str | None = None, workers: int | None = None, render_video: bool = True, section: str = "drop",
-        flash: bool = True) -> dict:
+        flash: bool = True, use_panns: bool = True, seed: int | None = None, references=None,
+        prompt: str = "") -> dict:
     import os
     from concurrent.futures import ThreadPoolExecutor
 
@@ -533,7 +814,8 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     work.mkdir(parents=True, exist_ok=True)
     workers = workers or max(2, min(6, (os.cpu_count() or 4) // 2))
     song_path = str(song)
-    skip = {Path(song_path).resolve()} | ({Path(end_card).resolve()} if end_card else set())
+    skip = ({Path(song_path).resolve()} | ({Path(end_card).resolve()} if end_card else set())
+            | {Path(r).resolve() for r in (references or [])})
     videos = [v for v in stills.find_videos(inputs, max_minutes) if Path(v).resolve() not in skip]
     if not videos:
         raise SystemExit("No clips to cut. Check the path (and --max-minutes).")
@@ -547,6 +829,15 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     print(f"  {music['tempo']:.0f} BPM; using {s0:.2f}s to {s0 + length:.2f}s (from {where})"
           f"{' plus ' + format(card_len, '.1f') + 's under the end card' if end_card else ''}; "
           + ("cutting on the drum hits" if cut == "auto" else f"a cut every {beats_per_shot(beat_len, cut)} beat(s)"))
+
+    from . import reference
+    if references or (prompt or "").strip():
+        print(f"Reading {len(references or [])} reference(s)" + (" and your direction" if (prompt or "").strip() else ""))
+    style = reference.build_style(references or [], prompt, use_llm, work, model)
+    if style["from"] != "defaults":
+        print(f"  style: shots about {style['target']:.2f}s ({style['min_shot']:.2f} to {style['max_shot']:.2f}), "
+              f"crowd every {style['crowd_every']} shot(s), {'a' if style['flash'] else 'no'} roll call, "
+              f"ends on the {style['end_on']}" + (f"; favor {', '.join(style['favor'])}" if style["favor"] else ""))
 
     cube_path = None
     if log != "none":
@@ -569,9 +860,21 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     with ThreadPoolExecutor(workers) as ex:
         clips = list(ex.map(look, videos))
 
+    from . import laughs
+    panns = use_panns and laughs._panns_available()
+    print(f"Listening to each clip for talking and laughter ({'PANNS' if panns else 'loudness only'})")
+    for i, c in enumerate(clips, 1):
+        audio = clip_audio(c["video"], work / "scan", panns)
+        attach_audio(c["rows"], audio)
+        c["audio_by"] = audio.get("by", "none")
+        print(f"\r  {i}/{len(clips)}", end="", flush=True)
+    print()
+
     # one frame per clip (its best moment) for the labels and the contact sheet
     def face_frame(c):
-        top = max(c["rows"], key=lambda r: r["score"]) if c["rows"] else {"t": c["duration"] / 2}
+        # the clip's biggest laugh when it has one (so Claude can see whether the crowd is laughing), else its best frame
+        top = (max(c["rows"], key=lambda r: r["score"] + 4.0 * r.get("laugh", 0.0)) if c["rows"]
+               else {"t": c["duration"] / 2})
         c["best_t"] = top["t"]
         c["box"] = top.get("box")
         return stills.grab(c["video"], top["t"], 960, c["cube"])
@@ -590,16 +893,24 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     tagged_by = "score only (no Claude)"
     if use_llm:
         try:
-            apply_tags(clips, tag_with_llm(pages, len(clips), model))
+            apply_tags(clips, tag_with_llm(pages, len(clips), model, style))
             tagged_by = "Claude"
             counts = {k: sum(c.get("kind") == k for c in clips) for k in ("stage", "crowd", "room", "other")}
             print("  Claude: " + ", ".join(f"{v} {k}" for k, v in counts.items() if v) + ", "
                   f"{len({c['person'] for c in clips if c.get('kind') == 'stage'})} different people on stage")
+            dropped = sum("left out" in c.get("note", "") for c in clips)
+            seated = sum(bool(c.get("performer")) for c in clips if c.get("kind") == "crowd")
+            if dropped or seated:
+                print(f"  {dropped} crowd clip(s) left out (nobody visibly engaged); {seated} with a performer in the "
+                      "seats, used only if needed and kept far from their stage shots")
         except Exception as e:
             print(f"  Claude's labels unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__}); "
                   "every clip is a plain shot")
 
-    shots = build_edit(clips, music, s0, drop, length, cut, flash)
+    if seed is None:
+        seed = int.from_bytes(os.urandom(2), "big")
+    print(f"Editing (seed {seed}; run again with --seed {seed} for this exact edit, or without it for a new take)")
+    shots = build_edit(clips, music, s0, drop, length, cut, flash, np.random.default_rng(seed), style)
     flashes = sum(s["kind"] == "roll call" for s in shots)
     print(f"Cut {len(shots)} shots from {len({s['clip'] for s in shots})} clips"
           + (f" (including a {flashes}-face roll call into the drop)" if flashes else ""))
@@ -608,8 +919,13 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
             "clips_total": len(clips), "clips_used": len({s["clip"] for s in shots}), "tagged_by": tagged_by,
             "beats": [b for b in music["beats"] if s0 - 1e-3 <= b <= s0 + length + card_len],
             "hits": [h for h in music["hits"] if s0 <= h[0] <= s0 + length]}
+    info["audio_by"] = "PANNS" if panns else "loudness"
+    info["seed"] = seed
+    info["style"] = {k: v for k, v in style.items() if k != "prompt"}
+    info["prompt"] = style.get("prompt", "")
     result = {"info": info, "shots": shots,
-              "clips": [{k: c.get(k) for k in ("name", "kind", "person", "energy", "note", "best_t")} for c in clips]}
+              "clips": [{k: c.get(k) for k in ("name", "kind", "person", "energy", "engaged", "performer", "full",
+                                               "note", "best_t")} for c in clips]}
     (out / "recap.json").write_text(json.dumps(result, indent=1, default=str))
     write_readme(out, info, shots)
     if render_video and shots:
@@ -634,6 +950,14 @@ def main(argv=None):
     ap.add_argument("--section", choices=["drop", "loudest"], default="drop",
                     help="drop (default): open a bar before the song's first drop; loudest: the loudest stretch")
     ap.add_argument("--no-flash", action="store_true", help="skip the roll call of comics into the drop")
+    ap.add_argument("--reference", action="append", default=[], metavar="VIDEO",
+                    help="a finished edit whose feel to follow (pace, structure, what it shows); repeat for more")
+    ap.add_argument("--prompt", default="", help='your direction in words, e.g. "worship night: the worship '
+                    'leader, hands raised, a full room"')
+    ap.add_argument("--seed", type=int, help="repeat an earlier edit exactly (each run prints its seed); by default "
+                    "every run is a fresh take")
+    ap.add_argument("--no-panns", action="store_true",
+                    help="judge talking by loudness instead of the PANNS audio model (no laughter detection)")
     ap.add_argument("--log", choices=["auto", "slog3", "none"], default="auto", help="color: as in roughcut stills")
     ap.add_argument("--exposure", type=float, default=1.0, help="exposure for the S-Log3 conversion")
     ap.add_argument("--max-minutes", type=float, default=5.0, help="skip clips longer than this (default 5)")
@@ -646,7 +970,8 @@ def main(argv=None):
     out = Path(a.out) if a.out else folder.parent / f"{folder.name}_recap"
     run(a.inputs, a.song.strip() if not Path(a.song).exists() else a.song, out, a.length, a.start, a.end_card,
         a.cut, a.log, a.exposure, a.max_minutes, not a.no_llm, render_video=not a.no_render, section=a.section,
-        flash=not a.no_flash)
+        flash=not a.no_flash, use_panns=not a.no_panns, seed=a.seed,
+        references=[r.strip() if not Path(r).exists() else r for r in a.reference], prompt=a.prompt)
 
 
 def stills_time(value: str) -> float:

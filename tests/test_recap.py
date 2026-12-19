@@ -87,6 +87,17 @@ class SongTests(unittest.TestCase):
         self.assertLessEqual(max(counts) - min(counts), 1)
 
 
+class VarietyTests(unittest.TestCase):
+    def test_hit_cuts_vary_with_the_seed(self):
+        beats = [round(0.5 * i, 3) for i in range(120)]
+        song = fake_song(beats, [0.5] * 60)
+        song["hits"] = sorted([(b, 1.0) for b in beats] + [(round(b + 0.25, 3), 0.8) for b in beats])
+        a = recap.hit_cuts(song, 10, 30, rng=np.random.default_rng(1))
+        b = recap.hit_cuts(song, 10, 30, rng=np.random.default_rng(2))
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, recap.hit_cuts(song, 10, 30, rng=np.random.default_rng(1)))
+
+
 class DropAndHitTests(unittest.TestCase):
     def song(self):
         beats = [round(0.5 * i, 3) for i in range(120)]
@@ -116,6 +127,7 @@ class DropAndHitTests(unittest.TestCase):
         lens = np.diff([10.0] + cuts + [30.0])
         self.assertTrue(all(recap.MIN_SHOT - 1e-6 <= x <= recap.MAX_SHOT + 1e-6 for x in lens[:-1]))
         self.assertAlmostEqual(float(lens.mean()), recap.TARGET_SHOT, delta=0.2)
+        self.assertGreaterEqual(lens[-1], recap.FINAL_SHOT)                   # the closing shot holds
 
     def test_motion_ignores_camera_shake(self):
         from roughcut import stills
@@ -134,6 +146,59 @@ class DropAndHitTests(unittest.TestCase):
         rows = [{"t": t, "score": 5.0, "move": 20.0 if t >= 6 else 0.0} for t in np.arange(0, 10, 0.5)]
         start, _ = recap.best_window(rows, 10.0, 1.0)
         self.assertGreaterEqual(start, 5.5)
+
+
+class TalkAndLaughTests(unittest.TestCase):
+    def rows(self, talk_from=None, laugh_at=None, n=20):
+        rows = []
+        for t in np.arange(0, n * 0.5, 0.5):
+            rows.append({"t": float(t), "score": 5.0, "move": 0.0,
+                         "speech": 0.9 if talk_from is not None and t >= talk_from else 0.05,
+                         "laugh": 0.9 if laugh_at is not None and abs(t - laugh_at) < 0.6 else 0.0})
+        return rows
+
+    def test_stage_shots_need_talking(self):
+        start, value = recap.best_window(self.rows(talk_from=5.0), 10.0, 1.0, mode="stage")
+        self.assertGreaterEqual(start, 4.75)                                   # only where the comic is talking
+        _, silent = recap.best_window(self.rows(), 10.0, 1.0, mode="stage")
+        self.assertLess(silent, value - 3)                                     # a silent clip scores far lower
+
+    def test_punch_ends_on_the_laugh(self):
+        rows = self.rows(talk_from=0.0, laugh_at=6.0)
+        start, _ = recap.best_window(rows, 10.0, 1.0, mode="punch")
+        self.assertTrue(4.5 <= start + 1.0 <= 6.5)                             # the shot ends as the laugh hits
+
+    def test_crowd_on_the_laugh(self):
+        start, _ = recap.best_window(self.rows(laugh_at=7.0), 10.0, 1.0, mode="crowd")
+        self.assertTrue(6.0 <= start <= 7.5)
+
+    def test_reaction_follows_a_punchline(self):
+        comic = clip("S1", person="comic")
+        comic["rows"] = self.rows(talk_from=0.0, laugh_at=6.0)
+        other = clip("S2", person="other")
+        other["rows"] = self.rows(talk_from=0.0)
+        crowd = clip("K1", kind="crowd", person="table")
+        crowd["rows"] = self.rows(laugh_at=3.0)
+        shots = recap.sequence([comic, other, crowd], [(0, 1), (1, 2), (2, 3)], ["stage", "stage", "crowd"])
+        self.assertEqual([s["clip"] for s in shots], ["S2", "S1", "K1"])
+        self.assertGreater(shots[1]["laugh_at_end"], 0.5)
+        self.assertGreater(shots[1]["talking"], 0.5)
+
+    def test_attach_audio_and_loudness(self):
+        rows = [{"t": 0.0}, {"t": 1.0}, {"t": 2.0}]
+        recap.attach_audio(rows, {"t": [0.5, 1.0, 1.5], "speech": [0.1, 0.8, 0.3], "laugh": [0, 0.5, 0]})
+        self.assertEqual([r["speech"] for r in rows], [0.1, 0.8, 0.3])
+        bare = [{"t": 0.0}]
+        recap.attach_audio(bare, {"t": [], "speech": [], "laugh": []})
+        self.assertEqual((bare[0]["speech"], bare[0]["laugh"]), (1.0, 0.0))     # no audio: not held against it
+        rate = 16000
+        quiet = np.random.default_rng(0).normal(0, 0.005, rate * 3)
+        loud = np.random.default_rng(1).normal(0, 0.2, rate * 3)
+        a = recap.loudness_audio(np.concatenate([quiet, loud]).astype(np.float32), rate)
+        first = np.mean([x for t, x in zip(a["t"], a["speech"]) if t < 2.5])
+        last = np.mean([x for t, x in zip(a["t"], a["speech"]) if t > 3.5])
+        self.assertGreater(last, first + 0.5)
+        self.assertEqual(set(a["laugh"]), {0.0})
 
 
 class RollCallTests(unittest.TestCase):
@@ -185,12 +250,60 @@ class ClipTests(unittest.TestCase):
 
     def test_apply_tags(self):
         clips = [clip("a"), clip("b"), clip("c")]
-        recap.apply_tags(clips, [{"number": 1, "kind": "crowd", "person": "front row", "energy": 9, "note": "x"},
+        recap.apply_tags(clips, [{"number": 1, "kind": "crowd", "person": "front row", "energy": 9, "note": "x",
+                                  "laughing": True, "performer": False, "full": 4},
                                  {"number": 2, "kind": "weird", "person": "", "energy": "high"},
                                  {"number": 7, "kind": "room"}, {"kind": "room"}])
         self.assertEqual((clips[0]["kind"], clips[0]["energy"]), ("crowd", 5))
         self.assertEqual((clips[1]["kind"], clips[1]["person"], clips[1]["energy"]), ("stage", "b", 3))
         self.assertEqual(clips[2]["kind"], "stage")
+
+    def test_crowd_must_laugh_and_be_guests(self):
+        clips = [clip("a"), clip("b"), clip("c")]
+        recap.apply_tags(clips, [
+            {"number": 1, "kind": "crowd", "person": "t1", "energy": 4, "laughing": True, "performer": False, "full": 5},
+            {"number": 2, "kind": "crowd", "person": "t2", "energy": 4, "laughing": False, "performer": False, "full": 5},
+            {"number": 3, "kind": "crowd", "person": "fur hat", "energy": 4, "laughing": True, "performer": "fur hat",
+             "full": 3}])
+        self.assertEqual([c["kind"] for c in clips], ["crowd", "other", "crowd"])
+        self.assertIn("nobody visibly engaged", clips[1]["note"])
+        self.assertEqual((clips[0]["performer"], clips[2]["performer"]), ("", "fur hat"))   # kept, but marked
+        self.assertEqual(clips[0]["full"], 5)
+
+    def test_worship_counts_as_engaged(self):
+        clips = [clip("w")]
+        recap.apply_tags(clips, [{"number": 1, "kind": "crowd", "person": "front rows", "energy": 4, "engaged": True,
+                                  "performer": "", "full": 4, "note": "hands raised, eyes closed"}])
+        self.assertEqual(clips[0]["kind"], "crowd")
+        silent = [{"t": float(t), "score": 5.0, "laugh": 0.0} for t in np.arange(0, 10, 0.5)]
+        self.assertIsNotNone(recap.best_window(silent, 10.0, 1.0, mode="crowd"))   # no laugh needed to be usable
+        self.assertIn("eyes closed in worship", recap.TAG_PROMPT)
+
+    def test_direction_reaches_claude(self):
+        style = {"prompt": "worship night, focus on the worship leader", "favor": ["hands raised"],
+                 "avoid": ["empty seats"], "notes": "warm and reverent"}
+        text = recap.direction_text(style)
+        for bit in ("worship leader", "hands raised", "empty seats", "warm and reverent"):
+            self.assertIn(bit, text)
+        self.assertEqual(recap.direction_text(None), "")
+
+    def test_style_shapes_the_edit(self):
+        self.assertEqual(recap.slot_kinds(6, False, True, crowd_every=0, end_on="stage"), ["stage"] * 6)
+        self.assertEqual(recap.slot_kinds(4, True, True, end_on="room")[-1], "room")
+        beats = [round(0.5 * i, 3) for i in range(80)]
+        song = fake_song(beats, [0.5] * 40)
+        song["hits"] = sorted([(round(b + 0.25, 3), 1.0) for b in beats])       # only off-beat hits
+        on_beat = recap.hit_cuts(song, 5, 20, style={"on_hits": False, "target": 2.0, "min_shot": 1.0, "max_shot": 3.0})
+        self.assertTrue(all(c in beats for c in on_beat))
+        self.assertTrue(all(1.0 <= b - a <= 3.0 for a, b in zip([5] + on_beat, on_beat)))
+
+    def test_limit_crowd(self):
+        kinds = ["room", "stage", "crowd", "stage", "crowd", "stage", "crowd", "stage", "crowd"]
+        two = recap.limit_crowd(kinds, 2)
+        self.assertEqual(two.count("crowd"), 2)
+        self.assertEqual(two[-1], "crowd")                                     # the closing laugh stays
+        self.assertEqual(recap.limit_crowd(kinds, 0).count("crowd"), 0)
+        self.assertEqual(recap.limit_crowd(kinds, 9), kinds)
 
     def test_slot_kinds(self):
         self.assertEqual(recap.slot_kinds(9, True, True),
@@ -204,8 +317,8 @@ class SequenceTests(unittest.TestCase):
         return [(i * length, (i + 1) * length) for i in range(n)]
 
     def test_rules(self):
-        clips = ([clip(f"s{i}", person=f"comic{i % 4}", energy=2 + i % 3) for i in range(10)]
-                 + [clip(f"c{i}", kind="crowd", person="audience") for i in range(3)]
+        clips = ([clip(f"s{i}", person=f"comic{i % 6}", energy=2 + i % 3) for i in range(10)]
+                 + [clip(f"c{i}", kind="crowd", person=f"table {i}") for i in range(3)]
                  + [clip("room", kind="room", person=""), clip("bad", kind="other", energy=5, score=99)])
         shots = recap.sequence(clips, self.slots(12))
         self.assertEqual(len(shots), 12)
@@ -224,6 +337,37 @@ class SequenceTests(unittest.TestCase):
         where = [i for i, s in enumerate(shots) if s["person"] == "host"]
         self.assertGreater(len(where), 1)                                    # a favorite returns...
         self.assertTrue(all(b - a >= recap.REPEAT_GAP for a, b in zip(where, where[1:])))   # ...but not too soon
+
+    def test_performers_in_the_crowd(self):
+        stage = [clip(f"S{i}", person=f"comic{i}") for i in range(12)]
+        guests = clip("G", kind="crowd", person="table", energy=1)
+        seat = clip("P", kind="crowd", person="comic3 in seat", energy=5)
+        seat["performer"] = "comic3"
+        kinds = ["stage"] * 11 + ["crowd"]
+        shots = recap.sequence(stage + [guests, seat], self.slots(12), kinds)
+        self.assertEqual(shots[-1]["clip"], "G")          # guests win even with less energy: avoid it when possible
+        kinds = ["stage", "stage", "crowd"] + ["stage"] * 8 + ["crowd"]
+        shots = recap.sequence(stage + [seat, guests], self.slots(12), kinds)
+        if "P" in [s["clip"] for s in shots]:            # when it has to be used, keep comic3 far away from it
+            p = [s["clip"] for s in shots].index("P")
+            on_stage = [i for i, s in enumerate(shots) if s["person"] == "comic3"]
+            self.assertTrue(all(abs(i - p) >= recap.PERFORMER_GAP for i in on_stage))
+
+    def test_seed_gives_a_different_take(self):
+        clips = [clip(f"S{i:02d}", person=f"comic{i}", energy=3) for i in range(30)]
+        one = recap.sequence(clips, self.slots(10), rng=np.random.default_rng(1))
+        again = recap.sequence([dict(c, windows={}) for c in clips], self.slots(10), rng=np.random.default_rng(1))
+        other = recap.sequence([dict(c, windows={}) for c in clips], self.slots(10), rng=np.random.default_rng(2))
+        self.assertEqual([s["clip"] for s in one], [s["clip"] for s in again])
+        self.assertNotEqual([s["clip"] for s in one], [s["clip"] for s in other])
+
+    def test_arrive_late_leave_early(self):
+        # a laugh from 3 to 7 seconds: the crowd shot sits inside it, never on its start or end
+        rows = [{"t": float(t), "score": 5.0, "laugh": 0.9 if 3.0 <= t <= 7.0 else 0.0}
+                for t in np.arange(0, 10, 0.25)]
+        start, _ = recap.best_window(rows, 10.0, 1.5, mode="crowd")
+        self.assertGreater(start, 3.0)
+        self.assertLess(start + 1.5, 7.0)
 
     def test_fewer_clips_than_shots_reuses_other_moments(self):
         clips = [clip("a", duration=12), clip("b", duration=12)]
@@ -265,7 +409,10 @@ class EndToEndTests(unittest.TestCase):
 
     def test_full_run_without_claude(self):
         out = self.dir / "out"
-        result = recap.run([self.clips], self.song, out, length=6, end_card=self.card, use_llm=False, log="none")
+        result = recap.run([self.clips], self.song, out, length=6, end_card=self.card, use_llm=False, log="none",
+                           use_panns=False)
+        self.assertEqual(result["info"]["audio_by"], "loudness")
+        self.assertTrue(list((out / "_work" / "scan").glob("*.audio.json")))   # cached for reruns
         shots = result["shots"]
         self.assertGreater(len(shots), 3)
         self.assertEqual(result["info"]["tagged_by"], "score only (no Claude)")
@@ -280,15 +427,21 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(list((out / "_work").glob("clips_*.jpg")))
 
     def test_run_with_claude_labels(self):
-        tags = [{"number": 1, "kind": "room", "person": "", "energy": 2, "note": "the sign"},
-                {"number": 2, "kind": "crowd", "person": "table", "energy": 5, "note": "laughing"},
-                {"number": 3, "kind": "other", "person": "", "energy": 1, "note": "floor"}]
+        tags = [{"number": 1, "kind": "room", "person": "", "energy": 2, "note": "the sign", "laughing": False,
+                 "performer": False, "full": 3},
+                {"number": 2, "kind": "crowd", "person": "table", "energy": 5, "note": "laughing", "laughing": True,
+                 "performer": False, "full": 5},
+                {"number": 3, "kind": "other", "person": "", "energy": 1, "note": "floor", "laughing": False,
+                 "performer": False, "full": 1},
+                {"number": 4, "kind": "crowd", "person": "comic in seat", "energy": 5, "note": "", "laughing": True,
+                 "performer": "c4.mp4", "full": 5}]
         with mock.patch.object(recap, "tag_with_llm", return_value=tags):
             result = recap.run([self.clips], self.song, self.dir / "o", length=6, use_llm=True, log="none",
-                               render_video=False)
+                               render_video=False, use_panns=False)
         self.assertEqual(result["info"]["tagged_by"], "Claude")
         self.assertEqual(result["shots"][0]["clip"], "c0.mp4")                # the room shot opens
         self.assertNotIn("c2.mp4", [s["clip"] for s in result["shots"]])      # "other" is never used
+        self.assertEqual(result["shots"][-1]["clip"], "c1.mp4")              # the guests' laugh closes, not the comic's
 
     def test_claude_failure_falls_back(self):
         with mock.patch.object(recap, "tag_with_llm", side_effect=RuntimeError("offline")):
@@ -317,11 +470,14 @@ class CliTests(unittest.TestCase):
             src = Path(d) / "Clips"
             src.mkdir()
             with mock.patch.object(recap, "run") as run:
-                recap.main([str(src), "--song", "x.mp3", "--start", "1:05"])
+                recap.main([str(src), "--song", "x.mp3", "--start", "1:05", "--reference", "a.mp4",
+                            "--reference", "b.mp4", "--prompt", "worship night"])
             args = run.call_args[0]
             self.assertEqual(args[2], Path(d) / "Clips_recap")
             self.assertEqual((args[3], args[4]), (23.0, 65.0))
             self.assertEqual((run.call_args[1]["section"], run.call_args[1]["flash"]), ("drop", True))
+            self.assertEqual(run.call_args[1]["references"], ["a.mp4", "b.mp4"])
+            self.assertEqual(run.call_args[1]["prompt"], "worship night")
 
 
 if __name__ == "__main__":
