@@ -12,6 +12,10 @@ license = { text = "MIT" }
 authors = [{ name = "James Hortman" }]
 dependencies = ["faster-whisper>=1.0", "anthropic>=2.8", "opencv-python-headless>=4.8,<5", "numpy", "pillow>=10", "tomli>=2; python_version < '3.11'"]
 
+[project.optional-dependencies]
+# Comedy mode's laugh detector (PANNS Cnn14). Without it, comedy mode falls back to a loudness check.
+comedy = ["panns-inference", "torch"]
+
 [project.scripts]
 roughcut = "roughcut.cli:main"
 

@@ -12,6 +12,10 @@ Those live in the workspace on the T7: `/Volumes/T7 Shield/KLP Workspace` (see i
 - Clean mode (`roughcut/clean`, `python -m roughcut.clean`) is built on the `clean-mode` branch, off `series-mode`.
   It is scored on James's own test take: `KLP Workspace/Projects/RoughCut Tests/<take>/answer_key.json`
   (run with `--key`). Rules changes should keep that scorecard and `tests/test_clean.py` passing.
+- Comedy mode (`roughcut set.mp4 --comedy`, `roughcut/laughs.py`) is built on the `comedy-mode` branch, off `clean-mode`.
+  Its tests (`tests/test_comedy.py`) use synthetic audio and fake laugh events only, never a model download.
+  The PANNS laugh model is an optional extra (`pip install -e ".[comedy]"`); roughcut downloads its files itself
+  into `~/panns_data` because panns-inference uses `wget`, which macOS doesn't have.
 - Keep the existing suite passing: `python -m unittest discover -s tests`
 - New graphics code gets its own tests in `tests/test_graphics.py`. Don't edit existing tests to make them pass.
 - James runs git himself from his Mac Terminal. Claude's shell on his Mac is a Linux VM that can't delete files,

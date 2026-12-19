@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from .media import MediaInfo, frames_to_tc, has_filter, run_ffmpeg, seconds_to_frames, tc_to_frames
-from .transcribe import to_srt
+from .transcribe import to_srt, transcribe_window, words_to_srt
 
 
 def write_edl(clips, media: MediaInfo, out: Path, title="roughcut", record_start="01:00:00:00") -> Path:
@@ -27,12 +27,31 @@ def write_edl(clips, media: MediaInfo, out: Path, title="roughcut", record_start
     return path
 
 
-def write_captions(segs, clips, out: Path) -> None:
-    (out / "full_transcript.srt").write_text(to_srt(segs))
+def write_captions(segs, clips, out: Path, video: str | None = None, model: str = "small",
+                   language: str | None = None, laughs: list | None = None) -> None:
+    """Full transcript files, plus one SRT per clip. Clip captions use word timings so they match the video: taken
+    from the transcript when it has them, otherwise from a quick word-timed transcription of just the clip. Falls
+    back to the transcript's line timings only if that isn't possible."""
+    (out / "full_transcript.srt").write_text(to_srt(segs) if segs else "")
     (out / "full_transcript.txt").write_text("\n".join(f"[{s['start']:.1f}] {s['text']}" for s in segs))
     for i, c in enumerate(clips, 1):
-        clip_segs = segs[c["start_segment"] : c["end_segment"] + 1]
-        (out / "clips" / f"clip_{i:02d}.srt").write_text(to_srt(clip_segs, offset=c["start"]))
+        srt = None
+        clip_segs = segs[c["start_segment"] : c["end_segment"] + 1] if segs else []
+        if clip_segs and all(s.get("words") for s in clip_segs):
+            srt = words_to_srt(clip_segs, c["start"], c["end"])
+        elif video:
+            try:
+                timed = transcribe_window(video, c["start"], c["end"], model, language)
+                if laughs:
+                    from .laughs import drop_laugh_words
+                    timed = drop_laugh_words(timed, laughs)  # same clean-up as the full transcript
+                (out / "clips" / f"clip_{i:02d}_words.json").write_text(json.dumps(timed, indent=1))
+                srt = words_to_srt(timed, c["start"], c["end"])
+            except ImportError:
+                pass
+        if srt is None:
+            srt = to_srt(clip_segs, offset=c["start"])
+        (out / "clips" / f"clip_{i:02d}.srt").write_text(srt)
 
 
 LAYOUTS = {
@@ -86,9 +105,23 @@ def grab_thumbnails(media: MediaInfo, clips, out: Path, per_clip=3) -> None:
                         str(out / "thumbnails" / f"clip_{i:02d}_option_{k + 1}.jpg")])
 
 
-def write_summary(clips, media: MediaInfo, out: Path) -> None:
+def _mmss(sec: float) -> str:
+    return f"{int(sec // 60)}:{sec % 60:04.1f}"
+
+
+def write_summary(clips, media: MediaInfo, out: Path, laughs: dict | None = None) -> None:
+    """clips.json plus a README.md of the picks. With laughs (comedy mode), the README adds the set's laugh numbers
+    and the laughs inside each pick."""
     (out / "clips.json").write_text(json.dumps({"source": media.path, "fps": media.fps, "clips": clips}, indent=2))
     md = ["# roughcut picks", "", f"Source: `{Path(media.path).name}`", ""]
+    if laughs is not None:
+        from .laughs import stats
+        st = stats(laughs["events"], media.duration)
+        md += ["## Laughs", "",
+               f"- **Laughs per minute:** {st['per_minute']} ({st['count']} laughs in {_mmss(media.duration)})",
+               f"- **Big laughs:** {st['big']}",
+               f"- **Biggest laugh:** " + (f"at {_mmss(st['biggest_at'])} ({st['biggest_len']}s)" if st["count"] else "none found"),
+               f"- **Detected by:** {laughs['method']} (threshold {laughs['threshold']})", ""]
     for i, c in enumerate(clips, 1):
         md += [
             f"## {i}. {c['title']}",
@@ -96,6 +129,9 @@ def write_summary(clips, media: MediaInfo, out: Path) -> None:
             f"- **Hook:** {c['hook']}",
             f"- **Thumbnail text:** {c['thumbnail_text']}",
             f"- **Picked by:** {c['picked_by']}" + (f" ({c['why']})" if c["why"] else ""),
-            "",
         ]
+        if laughs is not None:
+            items = [f"{_mmss(e['start'])} {e['size']} ({e['duration']}s)" for e in c.get("laughs", [])]
+            md.append(f"- **Laughs:** " + (", ".join(items) if items else "none"))
+        md.append("")
     (out / "README.md").write_text("\n".join(md))

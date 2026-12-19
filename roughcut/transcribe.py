@@ -10,8 +10,8 @@ SAMPLE_RATE = 16000
 FILLER_PROMPT = "Umm, let me think like, hmm... Okay, uh, here's what I'm, like, thinking. So, um, you know, I mean, basically."
 
 
-def load_audio(path: str):
-    """Decode any video's audio to 16 kHz mono float32 with ffmpeg.
+def load_audio(path: str, sample_rate: int = SAMPLE_RATE, start: float = 0.0, duration: float | None = None):
+    """Decode any video's audio to mono float32 with ffmpeg (16 kHz for Whisper; comedy mode's laugh model uses 32 kHz).
 
     We do this ourselves instead of letting faster-whisper use PyAV, because
     newer PyAV releases break faster-whisper's decoder, and ffmpeg reads every
@@ -25,8 +25,10 @@ def load_audio(path: str):
 
     require("ffmpeg")
     proc = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", path, "-vn", "-ac", "1",
-         "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"],
+        ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+        + (["-ss", f"{start:.3f}"] if start else []) + ["-i", path]
+        + (["-t", f"{duration:.3f}"] if duration else [])
+        + ["-vn", "-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "-"],
         capture_output=True,
     )
     if proc.returncode != 0:
@@ -56,7 +58,9 @@ def transcribe(path: str, model_size: str = "small", language: str | None = None
     for seg in segments:
         text = seg.text.strip()
         if text:
-            item = {"id": len(out), "start": round(seg.start, 3), "end": round(seg.end, 3), "text": text}
+            item = {"id": len(out), "start": round(seg.start, 3), "end": round(seg.end, 3), "text": text,
+                    # Whisper's own confidence: low logprob / high no-speech means it may have made the line up
+                    "logprob": round(seg.avg_logprob, 3), "no_speech": round(seg.no_speech_prob, 3)}
             if words:
                 item["words"] = [{"w": w.word.strip(), "start": round(w.start, 3), "end": round(w.end, 3),
                                   "p": round(w.probability, 3)}
@@ -73,6 +77,9 @@ def load_transcript(path: str) -> list[dict]:
     out = []
     for i, s in enumerate(segs):
         seg = {"id": i, "start": float(s["start"]), "end": float(s["end"]), "text": s["text"].strip()}
+        for k in ("logprob", "no_speech"):
+            if k in s:
+                seg[k] = s[k]
         if s.get("words"):
             seg["words"] = s["words"]  # kept when the transcript was made with word timings
         out.append(seg)
@@ -85,6 +92,64 @@ def srt_time(sec: float) -> str:
     m, ms = divmod(ms, 60_000)
     s, ms = divmod(ms, 1000)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+_MODELS = {}
+
+
+def transcribe_window(path: str, start: float, end: float, model_size: str = "small", language: str | None = None,
+                      device: str = "auto") -> list[dict]:
+    """Transcribe just start..end of a video with word timings, in source seconds. Used for clip captions: a short
+    window is quick, and word timings put each caption on screen exactly when it is said."""
+    from faster_whisper import WhisperModel
+
+    key = (model_size, device)
+    if key not in _MODELS:
+        _MODELS[key] = WhisperModel(model_size, device=device, compute_type="auto")
+    audio = load_audio(path, start=start, duration=end - start)
+    segments, _info = _MODELS[key].transcribe(audio, language=language, vad_filter=True, word_timestamps=True)
+    out = []
+    for seg in segments:
+        words = [{"w": w.word.strip(), "start": round(w.start + start, 3), "end": round(w.end + start, 3)}
+                 for w in (seg.words or []) if w.word.strip()]
+        if words:
+            out.append({"id": len(out), "start": round(seg.start + start, 3), "end": round(seg.end + start, 3),
+                        "text": seg.text.strip(), "words": words,
+                        "logprob": round(seg.avg_logprob, 3), "no_speech": round(seg.no_speech_prob, 3)})
+    return out
+
+
+def words_to_srt(segments: list[dict], start: float, end: float, max_words: int = 5, max_chars: int = 30,
+                 max_gap: float = 0.6, max_len: float = 2.5, hold: float = 0.3) -> str:
+    """Short social-style captions from word timings: a new caption at a sentence end, a pause, or when a line gets
+    long. Each caption shows from its first word to its last (plus a short hold), so it never runs ahead of the
+    speaker. Times are relative to the clip start; words outside start..end are left out."""
+    lines, cur = [], []
+    for seg in segments:
+        for w in seg.get("words") or []:
+            if w["end"] <= start or w["start"] >= end:
+                continue
+            ends = w["w"][-1:] in ".?!,"  # let a line take one more word rather than orphan a sentence's last
+            if cur and (len(cur) >= max_words + ends
+                        or len(" ".join(x["w"] for x in cur + [w])) > max_chars + 8 * ends
+                        or w["start"] - cur[-1]["end"] > max_gap
+                        or w["end"] - cur[0]["start"] > max_len
+                        or cur[-1]["w"][-1:] in ".?!"
+                        or (cur[-1]["w"][-1:] in ",;:" and len(cur) >= 3)):
+                lines.append(cur)
+                cur = []
+            cur.append(w)
+        if cur:
+            lines.append(cur)
+            cur = []
+    caps = []
+    for i, line in enumerate(lines):
+        a, b = max(line[0]["start"], start), min(line[-1]["end"], end)
+        nxt = lines[i + 1][0]["start"] if i + 1 < len(lines) else end
+        b = max(b, min(b + hold, nxt, end))
+        if b > a:
+            caps.append({"start": a, "end": b, "text": " ".join(w["w"] for w in line)})
+    return to_srt(caps, offset=start)
 
 
 def to_srt(segments: list[dict], offset: float = 0.0) -> str:

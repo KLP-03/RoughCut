@@ -79,6 +79,23 @@ roughcut podcast.mov --transcript podcast_roughcut/transcript.json   # reuse a t
 
 Layouts: `center` (one speaker), `stack` (two people, top and bottom), and `auto` (decides shot by shot). Run `roughcut --help` for everything.
 
+### Comedy mode
+
+For stand-up sets, the audience is the best judge of what's funny, so comedy mode picks bits by laughter instead of by the transcript alone. Whisper leaves laughter out of the transcript, so roughcut listens for it in the audio.
+
+```bash
+pip install -e ".[comedy]"            # optional: the PANNS laugh model (adds PyTorch)
+roughcut set.mp4 --comedy             # one set
+roughcut sets_folder/ --comedy        # every video in the folder, each in its own output folder
+```
+
+- **Finding laughs.** [PANNS](https://github.com/qiuqiangkong/panns_inference) (Cnn14, trained on AudioSet) scores laughter, chuckles, giggles, applause and cheering in 1-second windows. The first run downloads the model (about 330 MB) to `~/panns_data`. Without the comedy extra, or with `--no-panns`, roughcut measures how loud the room gets in the gaps where no one is talking. Each laugh is sized small, medium or big against the rest of the set, so a quiet room and a hot room are judged fairly.
+- **Picking.** Claude reads the transcript with a `[LAUGH 3.1s big]` line after every line that got a laugh. It starts each clip at the setup, prefers runs of tags that each land, and never ends mid-laugh. Without Claude, windows are ranked by total laughter, with a bonus for ending on a big laugh and a penalty for starting mid-laugh.
+- **Keeping the payoff.** Each clip runs on through its last laugh (plus half a second, at most 2.5 seconds past the last word). Captions stop at the last word.
+- **Output.** Everything above, plus a laugh section in `README.md` (laughs per minute, big laughs, the biggest laugh, and the laughs in each pick) and a marker on every laugh in each Resolve timeline, colored by size: green small, yellow medium, red big.
+
+Comedy mode defaults to 3 clips of 15 to 60 seconds with center framing. Laugh scores are cached in `laughs.json`, so `--laugh-threshold 0.3` (default 0.2) re-runs in seconds. A file that fails in a batch is reported, and the rest carry on.
+
 ### Building the timelines in DaVinci Resolve
 
 1. Open your project in Resolve.
@@ -93,14 +110,14 @@ Resolve creates a bin with one 1080x1920 timeline per clip, named with its numbe
 python -m unittest discover -s tests
 ```
 
-25 tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and an end-to-end run.
+The tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and end-to-end runs. Comedy mode's tests use synthetic audio and fake laugh events, so no model is downloaded: event thresholding and merging, laugh-to-line matching, end extension and its cap, the comedy ranking, a fake PANNS model, a batch with a broken file, and a full run.
 
 ## Roadmap
 
 - Show only the active speaker in wide shots, instead of stacking both
 - A clean mode that removes filler words and retakes from long-form footage
 - Animated captions and title cards rendered with [Remotion](https://www.remotion.dev/)
-- Batch mode for a folder of episodes or conference talks
+- Comedy mode: learn each venue's laugh threshold from a few hand-marked sets, and split a full show recording into one set per comic
 
 ## About
 

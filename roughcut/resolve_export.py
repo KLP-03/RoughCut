@@ -40,15 +40,35 @@ def build_plan(clips, media, name: str) -> dict:
                           "layers": transforms(mode, float(cx), media.width, media.height)})
             rec += src_out - src_in
     titles = {n: c.get("title", "") for n, c in enumerate(clips, 1)}
-    return {"name": name, "source": str(Path(media.path).resolve()), "fps": fps, "shots": shots, "titles": titles}
+    markers = {n: laugh_markers(c, fps) for n, c in enumerate(clips, 1) if c.get("laughs")}
+    return {"name": name, "source": str(Path(media.path).resolve()), "fps": fps, "shots": shots, "titles": titles,
+            "markers": markers}
+
+
+def laugh_markers(clip, fps) -> list[dict]:
+    """Comedy mode: one marker per laugh inside the clip, frames counted from the clip's first frame, colored by size."""
+    from .laughs import SIZE_COLORS
+
+    span = round((clip["end"] - clip["start"]) * fps)
+    out = []
+    for e in clip.get("laughs", []):
+        frame = max(0, round((e["start"] - clip["start"]) * fps))
+        if frame >= span:
+            continue
+        length = max(1, min(round(e["duration"] * fps), span - frame))
+        out.append({"frame": frame, "color": SIZE_COLORS.get(e["size"], "Yellow"), "name": f"Laugh ({e['size']})",
+                    "note": f"{e['duration']}s, peak {e['peak']}", "duration": length})
+    return out
 
 
 SCRIPT = r'''# roughcut: build a framed vertical timeline in DaVinci Resolve.
 # Open your project in Resolve, then go to Workspace > Console, choose Py3, and run:
 #   exec(open("__PATH__").read())
 import json
+import os
 
 PLAN = json.loads(r"""__PLAN__""")
+CLIPS_DIR = os.path.join(os.path.dirname(r"__PATH__"), "clips")  # where clip_01.srt etc. live
 TILT_SIGN = 1  # if stacked shots come out with top and bottom swapped, change this to -1 and run again
 
 
@@ -106,6 +126,12 @@ for number in clip_numbers:
     timeline.SetSetting("timelineResolutionWidth", "1080")
     timeline.SetSetting("timelineResolutionHeight", "1920")
     timeline.SetSetting("timelineInputResMismatchBehavior", "centerCrop")  # 1:1 pixels, so our numbers line up
+    fps = PLAN["fps"]  # match the footage so source frames and timeline frames are the same length
+    for rate in ([str(round(fps, 3)), "23.976"] if abs(fps - 23.976) < 0.01 else
+                 [str(round(fps, 3)), "29.97"] if abs(fps - 29.97) < 0.01 else
+                 [str(round(fps, 3)), "59.94"] if abs(fps - 59.94) < 0.01 else [str(round(fps))]):
+        if timeline.SetSetting("timelineFrameRate", rate):
+            break
     timeline.AddTrack("video")
     project.SetCurrentTimeline(timeline)  # AppendToTimeline places clips on the current timeline
     cursor = timeline.GetStartFrame()  # where the next shot starts; always the real end of the last one
@@ -125,7 +151,9 @@ for number in clip_numbers:
                 continue
             clip_item = placed[0]
             if end_offset is None:
-                end_offset = length - clip_item.GetDuration()  # 1 if Resolve came up a frame short
+                # only a 1-frame shortfall is Resolve's inclusive/exclusive endFrame quirk; anything bigger
+                # is a frame-rate difference, and carrying it forward would empty the later clips
+                end_offset = 1 if length - clip_item.GetDuration() == 1 else 0
                 if end_offset:
                     print("roughcut: Resolve's endFrame excludes the last frame; adjusting the remaining shots")
             clip_item.SetProperty("ZoomX", layer["zoom"])
@@ -136,6 +164,26 @@ for number in clip_numbers:
                 placed_end = clip_item.GetEnd()
         if placed_end is not None:
             cursor = placed_end
+    srt = os.path.join(CLIPS_DIR, f"clip_{number:02d}.srt")  # captions, timed from the clip's first frame
+    if os.path.exists(srt):
+        subs = pool.ImportMedia([srt]) or []
+        sub_ok = False
+        if subs:
+            if timeline.GetTrackCount("subtitle") == 0:
+                timeline.AddTrack("subtitle")
+            info = {"mediaPoolItem": subs[0], "recordFrame": timeline.GetStartFrame(), "trackIndex": 1}
+            frames = subs[0].GetClipProperty("Frames")
+            if str(frames).isdigit() and int(frames) > 0:
+                info.update(startFrame=0, endFrame=int(frames) - 1)
+            try:
+                pool.AppendToTimeline([info])
+                sub_ok = bool(timeline.GetItemListInTrack("subtitle", 1))
+            except Exception:
+                sub_ok = False
+        if not sub_ok:
+            print(f"roughcut: captions are in the bin as clip_{number:02d}.srt; drag it to the start of the subtitle track in", name)
+    for mk in PLAN.get("markers", {}).get(str(number), []):  # comedy mode: see the laughs while trimming
+        timeline.AddMarker(mk["frame"], mk["color"], mk["name"], mk["note"], mk["duration"])
     print("roughcut: built", name)
 
 print(f"roughcut: done. {len(clip_numbers)} timelines in the '{bin_name}' bin.")
