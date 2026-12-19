@@ -166,17 +166,55 @@ def plan_section(song: dict, length: float, start: float | None = None, mode: st
     return s0, s0
 
 
+SNARE_LEVEL = 0.75  # an off-beat hit counts as a snare when it's at least this close to the song's strongest ones
+
+
+def beat_and_snare(song: dict, start: float, end: float) -> list[tuple[float, float]]:
+    """Where an editor cuts: on the beat, and on the strongest hits between beats (the snare's off-beat accents),
+    wherever the song puts them: halfway in a straight groove, a third and two thirds of the way in a swung or
+    triplet one. The weaker, busier hits (hi-hats, ghost notes, rolls) are left out: cutting on those reads as busy.
+    Each place gets a weight: a beat with a hit on it is strongest, then a bare beat or a strong snare."""
+    beats = list(song["beats"])
+    hits = [(t, w) for t, w in song["hits"] if start - 0.1 < t < end + 0.1]
+    times = np.array([t for t, _ in hits]) if hits else np.array([])
+
+    def hit_near(t, tol=0.04):
+        if not len(times):
+            return 0.0
+        i = int(np.argmin(np.abs(times - t)))
+        return hits[i][1] if abs(times[i] - t) <= tol else 0.0
+
+    out = []
+    offbeat = []
+    for i, b in enumerate(beats):
+        if start < b < end:
+            out.append((float(b), 0.85 + 0.15 * min(hit_near(b), 1.0)))
+        if i + 1 < len(beats):
+            nxt = beats[i + 1]
+            span = nxt - b
+            for t, w in hits:
+                if b + 0.2 * span < t < nxt - 0.2 * span and start < t < end:
+                    offbeat.append((t, w))
+    if offbeat:
+        # the strong off-beat accents, measured against the strongest ones in this stretch of the song (its 90th
+        # percentile), so hi-hats and ghost notes stay out however many of them there are
+        cut_off = SNARE_LEVEL * float(np.quantile([w for _, w in offbeat], 0.9))
+        out += [(float(t), 0.55 + 0.35 * min(w, 1.0)) for t, w in offbeat if w >= cut_off]
+    return sorted(out)
+
+
 def hit_cuts(song: dict, start: float, end: float, target: float | None = None, rng=None,
              style: dict | None = None) -> list[float]:
-    """Cut points between start and end, each on a drum hit: from each cut, the next one is the hit that best balances
-    how hard it hits against how close the shot comes to the target length. On-beat hits get a small bonus, so the
-    edit locks to the groove but still catches the off-beat snares and hi-hats. Shot lengths vary naturally."""
+    """Cut points between start and end, on the beat or on an off-beat snare (see beat_and_snare): from each cut, the
+    next one is the place that best balances how hard it hits against how close the shot comes to the target length.
+    On-beat places get a small bonus, so the edit locks to the groove and moves to the snare when it lands better.
+    Shot lengths vary naturally."""
     style = style or {}
     target = target or style.get("target", TARGET_SHOT)
     lo, hi = style.get("min_shot", MIN_SHOT), style.get("max_shot", MAX_SHOT)
     beats = np.asarray(song["beats"])
     if style.get("on_hits", True):
-        hits = [(t, w) for t, w in song["hits"] if start < t < end]
+        hits = beat_and_snare(song, start, end)
     else:   # the references cut on the beat, not on every hit
         hits = [(float(b), 1.0) for b in beats if start < b < end]
     cuts, t = [], start
@@ -188,9 +226,8 @@ def hit_cuts(song: dict, start: float, end: float, target: float | None = None, 
         aim = target * (float(rng.uniform(0.7, 1.45)) if rng is not None else 1.0)
 
         def value(c):
-            h, w = c
-            on_beat = len(beats) and float(np.min(np.abs(beats - h))) < 0.04
-            return w + (0.25 if on_beat else 0.0) - 1.1 * abs((h - t) - aim) / aim
+            h, w = c   # the weight already says how strong a place to cut it is (beat, snare)
+            return w - 1.1 * abs((h - t) - aim) / aim
         t = max(cands, key=value)[0]
         cuts.append(round(t, 4))
     while cuts and end - cuts[-1] < max(FINAL_SHOT, lo):   # don't let the closing shot flash by
@@ -521,8 +558,9 @@ def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1, crowd_ev
     def next_gap():
         if rng is None:
             return every
-        # anywhere from about half to about double the average gap, so the rhythm never settles
-        return int(rng.integers(max(2, every // 2), max(every * 2, every + 3) + 1))
+        # from a bit over half to one and a half times the average gap: the rhythm never settles, but the crowd
+        # never disappears for long stretches either
+        return int(rng.integers(max(2, round(every * 0.6)), max(round(every * 1.5), every + 2) + 1))
 
     kinds, run = [], 0
     gap = next_gap() if every else 0
@@ -803,6 +841,169 @@ def render(shots: list[dict], song_path: str, song_start: float, music_len: floa
     return out
 
 
+def video_fps(path: str) -> float:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
+                          "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout.strip()
+    try:
+        a, b = out.split("/")
+        return float(a) / float(b)
+    except (ValueError, ZeroDivisionError):
+        return FPS
+
+
+def resolve_plan(shots: list[dict], info: dict, name: str, cube: str | None = None) -> dict:
+    """Everything the Resolve script needs, in frames: each shot's source in point and length, the song's start,
+    the end card, and markers for the drop, every beat and the crowd reactions."""
+    fps = FPS
+    counts = frame_counts([(s["song_start"], s["song_end"]) for s in shots], info["song_start"], fps)
+    rates = {}
+    pieces = []
+    for s, n in zip(shots, counts):
+        f = rates.setdefault(s["video"], video_fps(s["video"]))
+        pieces.append({"path": str(Path(s["video"]).resolve()), "src_in": int(round(s["in"] * f)), "frames": n,
+                       "src_frames": max(1, int(round(n * f / fps))), "kind": s["kind"],
+                       "label": f"{s['kind']}: {s['person'] or s['clip']}", "lut": bool(s.get("cube"))})
+    card = info.get("end_card")
+    card_frames = int(round(info.get("end_card_len", 0) * fps)) if card else 0
+    total = sum(counts) + card_frames
+    s0 = info["song_start"]
+    markers = []
+    if info.get("drop", s0) > s0:
+        markers.append({"frame": int(round((info["drop"] - s0) * fps)), "color": "Red", "name": "drop",
+                        "note": "the song's first drop: the roll call lands here"})
+    for b in info.get("beats", []):
+        f = int(round((b - s0) * fps))
+        if 0 <= f < total and not any(abs(m["frame"] - f) < 2 for m in markers):
+            markers.append({"frame": f, "color": "Blue", "name": "beat", "note": ""})
+    at = 0
+    for p, n in zip(pieces, counts):
+        if p["kind"] == "crowd":
+            markers.append({"frame": at, "color": "Green", "name": "crowd reaction", "note": p["label"]})
+        at += n
+    song_fps = video_fps(info["song"])
+    card_fps = video_fps(card) if card else fps
+    return {"name": name, "fps": fps, "width": OUT_W, "height": OUT_H, "pieces": pieces,
+            "song": str(Path(info["song"]).resolve()), "song_start": int(round(s0 * song_fps)), "song_fps": song_fps,
+            "song_frames": total, "end_card": str(Path(card).resolve()) if card else None,
+            "end_card_frames": card_frames,
+            "end_card_src_frames": max(1, int(round(card_frames * card_fps / fps))) if card else 0,
+            "lut": cube, "markers": sorted(markers, key=lambda m: m["frame"])}
+
+
+RESOLVE_SCRIPT = r'''# roughcut recap: build the recap as a timeline in DaVinci Resolve, from the original clips.
+# Workspace > Console > Py3, then:  exec(open("__PATH__").read())
+import json
+
+PLAN = json.loads(r"""__PLAN__""")
+
+
+def get_resolve():
+    for getter in (lambda: resolve, lambda: app.GetResolve()):
+        try:
+            return getter()
+        except NameError:
+            pass
+    import DaVinciResolveScript as bmd
+    return bmd.scriptapp("Resolve")
+
+
+pm = get_resolve().GetProjectManager()
+project = pm.GetCurrentProject() or pm.CreateProject("roughcut recap")
+pool = project.GetMediaPool()
+root = pool.GetRootFolder()
+bin_ = next((f for f in root.GetSubFolderList() if f.GetName() == "roughcut recap"), None) \
+    or pool.AddSubFolder(root, "roughcut recap")
+
+known = {}
+folders = [root]
+while folders:
+    fo = folders.pop()
+    folders += fo.GetSubFolderList()
+    for c in fo.GetClipList():
+        known[c.GetClipProperty("File Path")] = c
+
+wanted = {p["path"] for p in PLAN["pieces"]} | {PLAN["song"]}
+if PLAN["end_card"]:
+    wanted.add(PLAN["end_card"])
+missing = sorted(p for p in wanted if p not in known)
+if missing:
+    pool.SetCurrentFolder(bin_)
+    for item in pool.ImportMedia(missing) or []:
+        known[item.GetClipProperty("File Path")] = item
+lost = [p for p in wanted if p not in known]
+if lost:
+    raise SystemExit("roughcut: couldn't import " + ", ".join(lost) + ". Is the drive connected?")
+
+name, k = PLAN["name"], 2
+timeline = pool.CreateEmptyTimeline(name)
+while timeline is None and k < 50:
+    timeline = pool.CreateEmptyTimeline(f"{PLAN['name']} ({k})")
+    k += 1
+if timeline is None:
+    raise SystemExit("roughcut: couldn't create a timeline")
+project.SetCurrentTimeline(timeline)
+timeline.SetSetting("useCustomSettings", "1")       # vertical, whatever the project is set to
+timeline.SetSetting("timelineResolutionWidth", str(PLAN["width"]))
+timeline.SetSetting("timelineResolutionHeight", str(PLAN["height"]))
+
+start = timeline.GetStartFrame()
+cursor, quirk, misses, luts = start, None, 0, 0
+for p in PLAN["pieces"]:
+    info = {"mediaPoolItem": known[p["path"]], "startFrame": p["src_in"],
+            "endFrame": p["src_in"] + p["src_frames"] - 1 + (quirk or 0), "recordFrame": cursor,
+            "trackIndex": 1, "mediaType": 1}
+    placed = pool.AppendToTimeline([info])
+    if placed and quirk is None:
+        quirk = 1 if p["src_frames"] - placed[0].GetDuration() == 1 else 0
+    if not placed:
+        misses += 1
+    elif PLAN["lut"] and p["lut"]:
+        try:
+            luts += bool(placed[0].SetLUT(1, PLAN["lut"]))
+        except Exception:
+            pass
+    cursor += p["frames"]     # cuts stay on the planned frames (on the beat) whatever happened above
+
+if PLAN["end_card"]:
+    card = {"mediaPoolItem": known[PLAN["end_card"]], "startFrame": 0,
+            "endFrame": PLAN["end_card_src_frames"] - 1 + (quirk or 0), "recordFrame": cursor,
+            "trackIndex": 1, "mediaType": 1}
+    if not pool.AppendToTimeline([card]):
+        print("roughcut: couldn't place the end card")
+
+song_len = int(round(PLAN["song_frames"] * PLAN["song_fps"] / PLAN["fps"]))
+music = {"mediaPoolItem": known[PLAN["song"]], "startFrame": PLAN["song_start"],
+         "endFrame": PLAN["song_start"] + song_len - 1, "recordFrame": start, "trackIndex": 1, "mediaType": 2}
+if not pool.AppendToTimeline([music]):
+    print("roughcut: couldn't place the song; put it on audio track 1 from "
+          + format(PLAN["song_start"] / PLAN["song_fps"], ".2f") + "s into the file")
+
+for m in PLAN["markers"]:
+    timeline.AddMarker(m["frame"], m["color"], m["name"], m["note"], 1)
+
+print(f"roughcut: built '{timeline.GetName()}': {len(PLAN['pieces']) - misses} shots"
+      + (f" ({misses} FAILED to place)" if misses else "") + (", the end card" if PLAN["end_card"] else "")
+      + f", the song, {len(PLAN['markers'])} markers"
+      + (f"; the S-Log3 conversion LUT on {luts} shots" if PLAN["lut"] else ""))
+print("roughcut: markers: Red = the drop, Blue = beats, Green = crowd reactions")
+if PLAN["lut"] and not luts:
+    print("roughcut: the LUT couldn't be applied by script; add " + PLAN["lut"] + " on node 1, or grade as usual")
+'''
+
+
+def write_resolve_script(shots: list[dict], info: dict, out: Path, cube: str | None = None,
+                         name: str | None = None) -> Path:
+    """The Resolve script that rebuilds the recap from the original clips, for finishing by hand."""
+    path = Path(out) / "resolve_recap_timeline.py"
+    lut = None
+    if cube and Path(cube).exists():
+        lut = str((Path(out) / "slog3_to_rec709.cube").resolve())
+        Path(lut).write_bytes(Path(cube).read_bytes())
+    plan = resolve_plan(shots, info, name or f"{Path(info['song']).stem[:30]} recap", lut)
+    path.write_text(RESOLVE_SCRIPT.replace("__PLAN__", json.dumps(plan)).replace("__PATH__", str(path.resolve())))
+    return path
+
+
 def write_readme(out: Path, info: dict, shots: list[dict]) -> None:
     lines = [f"# Recap: {Path(info['song']).stem}", "",
              f"- Song section: {info['song_start']:.2f}s to {info['song_start'] + info['music_len']:.2f}s, "
@@ -955,6 +1156,10 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
                                                "note", "best_t")} for c in clips]}
     (out / "recap.json").write_text(json.dumps(result, indent=1, default=str))
     write_readme(out, info, shots)
+    if shots:
+        script = write_resolve_script(shots, info, out, cube_path)
+        print("Resolve timeline: in Workspace > Console (Py3), run")
+        print(f'    exec(open("{script.resolve()}").read())')
     if render_video and shots:
         print("Rendering the preview")
         video = render(shots, song_path, s0, length, out / "recap.mp4", end_card, work)

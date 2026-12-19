@@ -98,6 +98,39 @@ class VarietyTests(unittest.TestCase):
         self.assertEqual(a, recap.hit_cuts(song, 10, 30, rng=np.random.default_rng(1)))
 
 
+class BeatAndSnareTests(unittest.TestCase):
+    def test_beat_and_snare_only(self):
+        beats = [round(0.5 * i, 3) for i in range(40)]
+        song = fake_song(beats, [0.5] * 20)
+        song["hits"] = sorted([(b, 1.0) for b in beats]                                   # kick on the beat
+                              + [(round(b + 0.25, 3), 0.9) for b in beats[::2]]              # snare off-beat accents
+                              + [(round(b + 0.125, 3), 0.4) for b in beats]                  # busy, lighter hi-hat 16ths
+                              + [(round(b + 0.25, 3), 0.3) for b in beats[1::2]])            # ghost notes
+        places = recap.beat_and_snare(song, 2.0, 12.0)
+        times = [t for t, _ in places]
+        self.assertTrue(all(round(t % 0.5, 3) in (0.0, 0.25) for t in times))             # no hi-hats or ghosts
+        snares = [t for t in times if round(t % 0.5, 3) == 0.25]
+        self.assertTrue(snares)
+        self.assertTrue(all(round((t - 0.25) % 1.0, 3) == 0.0 for t in snares))         # only the strong ones
+        cuts = recap.hit_cuts(song, 2.0, 12.0, rng=np.random.default_rng(4))
+        self.assertTrue(set(cuts) <= set(times))
+        on_beat = sum(round(c % 0.5, 3) == 0.0 for c in cuts)
+        self.assertGreater(on_beat, len(cuts) / 2)                                       # mostly the beat...
+        self.assertGreater(len(cuts) - on_beat, 0)                                       # ...moving to the snare
+
+
+    def test_swung_snares(self):
+        beats = [round(0.6 * i, 3) for i in range(40)]
+        song = fake_song(beats, [0.5] * 24)
+        song["hits"] = sorted([(b, 1.0) for b in beats] + [(round(b + 0.2, 3), 0.9) for b in beats]  # a third in
+                              + [(round(b + 0.4, 3), 0.85) for b in beats]                           # two thirds in
+                              + [(round(b + 0.1, 3), 0.3) for b in beats])                          # light hats
+        times = [t for t, _ in recap.beat_and_snare(song, 2.0, 20.0)]
+        offs = {round((t % 0.6) / 0.6, 2) for t in times}
+        self.assertTrue({0.33, 0.67} <= offs)                                         # snares where they fall
+        self.assertNotIn(0.17, offs)                                                  # not the light hats
+
+
 class DropAndHitTests(unittest.TestCase):
     def song(self):
         beats = [round(0.5 * i, 3) for i in range(120)]
@@ -305,6 +338,9 @@ class ClipTests(unittest.TestCase):
         self.assertGreater(len(set(gaps[:-1])), 1)                             # not a fixed rhythm
         self.assertTrue(all(g >= 3 for g in gaps))                             # at least two stage shots between
         self.assertGreaterEqual(max(gaps[:-1]) - min(gaps[:-1]), 2)            # a real spread, not 5, 5, 5, 4
+        wide = recap.slot_kinds(80, False, True, crowd_every=6, rng=np.random.default_rng(5))
+        spots = [i for i, k in enumerate(wide) if k == "crowd"]
+        self.assertLessEqual(max(b - a for a, b in zip(spots, spots[1:])), 10)  # never a long stretch without one
         alternating = recap.slot_kinds(10, False, True, crowd_every=1)
         self.assertNotIn(["crowd", "stage", "crowd"],
                          [alternating[i:i + 3] for i in range(len(alternating) - 2)])
@@ -510,3 +546,136 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeResolve:
+    """Just enough of DaVinci Resolve's scripting API to run the recap script and see what it builds."""
+
+    class Item:
+        def __init__(self, path):
+            self.path = path
+
+        def GetClipProperty(self, key):
+            return self.path if key == "File Path" else ""
+
+    class Placed:
+        def __init__(self, info):
+            self.info = info
+            self.lut = None
+
+        def GetDuration(self):
+            return self.info["endFrame"] - self.info["startFrame"] + 1
+
+        def SetLUT(self, node, path):
+            self.lut = (node, path)
+            return True
+
+    def __init__(self):
+        self.appended, self.markers, self.settings, self.imported = [], [], {}, []
+        fake = self
+
+        class Folder:
+            def __init__(self, name):
+                self.name = name
+
+            def GetName(self):
+                return self.name
+
+            def GetSubFolderList(self):
+                return []
+
+            def GetClipList(self):
+                return []
+
+        class Timeline:
+            def GetName(self):
+                return "test recap"
+
+            def GetStartFrame(self):
+                return 86400
+
+            def SetSetting(self, k, v):
+                fake.settings[k] = v
+                return True
+
+            def AddMarker(self, frame, color, name, note, dur):
+                fake.markers.append((frame, color, name))
+                return True
+
+        class Pool:
+            def GetRootFolder(self):
+                return Folder("root")
+
+            def AddSubFolder(self, parent, name):
+                return Folder(name)
+
+            def SetCurrentFolder(self, f):
+                return True
+
+            def ImportMedia(self, paths):
+                fake.imported += paths
+                return [FakeResolve.Item(p) for p in paths]
+
+            def CreateEmptyTimeline(self, name):
+                return Timeline()
+
+            def AppendToTimeline(self, infos):
+                placed = [FakeResolve.Placed(i) for i in infos]
+                fake.appended += placed
+                return placed
+
+        class Project:
+            def GetMediaPool(self):
+                return Pool()
+
+            def SetCurrentTimeline(self, t):
+                return True
+
+        class PM:
+            def GetCurrentProject(self):
+                return Project()
+
+        self.pm = PM()
+
+    def GetProjectManager(self):
+        return self.pm
+
+
+class ResolveTests(unittest.TestCase):
+    def test_script_builds_the_timeline(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            a = make_video(d / "a.mp4", seconds=4)
+            b = make_video(d / "b.mp4", seconds=4)
+            card = make_video(d / "card.mp4", seconds=2)
+            song = click_track(d / "song.wav", seconds=20)
+            cube = d / "x.cube"
+            cube.write_text("LUT_3D_SIZE 2\n" + "0 0 0\n" * 8)
+            shots = [{"song_start": 5.0, "song_end": 6.0, "video": a, "in": 1.0, "kind": "room", "person": "",
+                      "clip": "a.mp4", "cube": str(cube)},
+                     {"song_start": 6.0, "song_end": 6.5, "video": b, "in": 2.0, "kind": "crowd", "person": "table",
+                      "clip": "b.mp4", "cube": None},
+                     {"song_start": 6.5, "song_end": 8.0, "video": a, "in": 2.0, "kind": "stage", "person": "comic",
+                      "clip": "a.mp4", "cube": str(cube)}]
+            info = {"song": song, "song_start": 5.0, "drop": 6.0, "end_card": card, "end_card_len": 2.0,
+                    "beats": [5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0]}
+            path = recap.write_resolve_script(shots, info, d, str(cube))
+            fake = FakeResolve()
+            exec(compile(path.read_text(), str(path), "exec"), {"resolve": fake})
+            video = [p for p in fake.appended if p.info["mediaType"] == 1]
+            audio = [p for p in fake.appended if p.info["mediaType"] == 2]
+            self.assertEqual(len(video), 4)                                   # three shots and the end card
+            records = [p.info["recordFrame"] - 86400 for p in video]
+            fps = recap.FPS
+            self.assertEqual(records, [0, round(1.0 * fps), round(1.5 * fps), round(3.0 * fps)])   # cuts on plan
+            self.assertEqual(video[0].info["startFrame"], 24)                 # 1s into a 24 fps clip
+            self.assertEqual(video[0].lut[0], 1)                              # S-Log3 LUT on node 1
+            self.assertIsNone(video[1].lut)                                   # not on clips that weren't log
+            self.assertEqual(len(audio), 1)
+            self.assertEqual(audio[0].info["recordFrame"], 86400)
+            colors = {c for _, c, _ in fake.markers}
+            self.assertEqual(colors, {"Red", "Blue", "Green"})                # drop, beats, crowd
+            self.assertIn((round(1.0 * fps), "Red", "drop"), fake.markers)
+            self.assertEqual((fake.settings["timelineResolutionWidth"], fake.settings["timelineResolutionHeight"]),
+                             ("1080", "1920"))
+            self.assertTrue((d / "slog3_to_rec709.cube").exists())
