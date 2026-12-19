@@ -136,7 +136,9 @@ roughcut recap Clips/ --song song.mp3 --reference last_recap.mp4 --reference cli
   - Crowd shots only where faces are clearly engaged, in whatever way fits the event: laughing, cheering, clapping, singing along, or hands raised with eyes closed in worship. Laughter or applause in the audio is a bonus, never a requirement, since a room in prayer is silent. Reactions are placed after stage shots that end as the room reacts (the line lands) or on a big gesture, so those moments make it in; it isn't a strict one-for-one.
   - Arrive late, leave early: every shot cuts in with its action or laugh already under way and out before it stops, so a laugh never visibly starts or dies on screen.
   - The room should look full of guests: crowd shots with a performer in the seats are only used when there aren't enough others, and then at least 8 shots away from that performer's stage shots.
-  - Favorites can come back, but never within 4 shots; each clip is used once while there are fresh ones; the edit ends on a crowd reaction.
+  - No fixed rhythm: crowd reactions come at varying gaps, always with at least two stage shots between them, and never more than about a third of the edit, so it doesn't bounce comic, crowd, comic, crowd.
+  - Spread the lineup: a person can come back, but not within 6 shots, and each return costs more than someone new; the same guests don't appear twice when other laughs will do; each clip is used once while there are fresh ones; the edit ends on a crowd reaction.
+  - `--roll-call` always opens with the roll call, whatever the references and brief suggest; `--no-flash` never does.
   - No two runs cut the same: each run picks a seed that nudges shot lengths and choices between near-equal shots. The seed is printed and saved; `--seed N` repeats an edit you liked.
   - Without Claude every clip is a plain shot. Clips longer than 5 minutes (full recordings) are skipped.
 - **Output.** `recap.mp4` (1080x1920, S-Log3 converted, the song and the end card), `recap.json` and `README.md` listing every shot (song time, clip, in point, length, who), and `_work/clips_*.jpg` contact sheets of what Claude saw.

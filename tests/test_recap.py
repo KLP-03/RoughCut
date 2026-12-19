@@ -297,6 +297,17 @@ class ClipTests(unittest.TestCase):
         self.assertTrue(all(c in beats for c in on_beat))
         self.assertTrue(all(1.0 <= b - a <= 3.0 for a, b in zip([5] + on_beat, on_beat)))
 
+    def test_crowd_gaps_vary_and_never_alternate(self):
+        rng = np.random.default_rng(3)
+        kinds = recap.slot_kinds(40, False, True, crowd_every=3, rng=rng)
+        where = [i for i, k in enumerate(kinds) if k == "crowd"]
+        gaps = [b - a for a, b in zip(where, where[1:])]
+        self.assertGreater(len(set(gaps[:-1])), 1)                             # not a fixed rhythm
+        self.assertTrue(all(g >= 3 for g in gaps))                             # at least two stage shots between
+        alternating = recap.slot_kinds(10, False, True, crowd_every=1)
+        self.assertNotIn(["crowd", "stage", "crowd"],
+                         [alternating[i:i + 3] for i in range(len(alternating) - 2)])
+
     def test_limit_crowd(self):
         kinds = ["room", "stage", "crowd", "stage", "crowd", "stage", "crowd", "stage", "crowd"]
         two = recap.limit_crowd(kinds, 2)
@@ -317,7 +328,7 @@ class SequenceTests(unittest.TestCase):
         return [(i * length, (i + 1) * length) for i in range(n)]
 
     def test_rules(self):
-        clips = ([clip(f"s{i}", person=f"comic{i % 6}", energy=2 + i % 3) for i in range(10)]
+        clips = ([clip(f"s{i}", person=f"comic{i % 10}", energy=2 + i % 3) for i in range(10)]
                  + [clip(f"c{i}", kind="crowd", person=f"table {i}") for i in range(3)]
                  + [clip("room", kind="room", person=""), clip("bad", kind="other", energy=5, score=99)])
         shots = recap.sequence(clips, self.slots(12))
@@ -332,8 +343,8 @@ class SequenceTests(unittest.TestCase):
         self.assertEqual([s["song_end"] for s in shots[:-1]], [s["song_start"] for s in shots[1:]])
 
     def test_people_come_back_but_not_too_soon(self):
-        clips = [clip(f"a{i}", person="host", energy=5) for i in range(4)] + [clip(f"b{i}", person=f"c{i}") for i in range(8)]
-        shots = recap.sequence(clips, self.slots(12), ["stage"] * 12)
+        clips = [clip(f"a{i}", person="host", energy=5) for i in range(4)] + [clip(f"b{i}", person=f"c{i}") for i in range(6)]
+        shots = recap.sequence(clips, self.slots(14), ["stage"] * 14)
         where = [i for i, s in enumerate(shots) if s["person"] == "host"]
         self.assertGreater(len(where), 1)                                    # a favorite returns...
         self.assertTrue(all(b - a >= recap.REPEAT_GAP for a, b in zip(where, where[1:])))   # ...but not too soon
@@ -352,6 +363,16 @@ class SequenceTests(unittest.TestCase):
             p = [s["clip"] for s in shots].index("P")
             on_stage = [i for i, s in enumerate(shots) if s["person"] == "comic3"]
             self.assertTrue(all(abs(i - p) >= recap.PERFORMER_GAP for i in on_stage))
+
+    def test_guests_dont_repeat_when_others_will_do(self):
+        stage = [clip(f"S{i:02d}", person=f"comic{i}") for i in range(12)]
+        crowd = [clip("K1", kind="crowd", person="leather jacket", energy=5),
+                 clip("K2", kind="crowd", person="leather jacket", energy=5),
+                 clip("K3", kind="crowd", person="table by the bar", energy=2)]
+        kinds = ["stage", "stage", "crowd"] + ["stage"] * 8 + ["crowd"]
+        shots = recap.sequence(stage + crowd, self.slots(12), kinds)
+        guests = [s["person"] for s in shots if s["kind"] == "crowd"]
+        self.assertEqual(len(guests), len(set(guests)))                      # two different sets of faces
 
     def test_seed_gives_a_different_take(self):
         clips = [clip(f"S{i:02d}", person=f"comic{i}", energy=3) for i in range(30)]
@@ -478,6 +499,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual((run.call_args[1]["section"], run.call_args[1]["flash"]), ("drop", True))
             self.assertEqual(run.call_args[1]["references"], ["a.mp4", "b.mp4"])
             self.assertEqual(run.call_args[1]["prompt"], "worship night")
+            self.assertFalse(run.call_args[1]["roll_call"])
 
 
 if __name__ == "__main__":

@@ -130,7 +130,8 @@ speakers, worship leaders, bands), "crowd" (the audience) and "room" (the venue,
 
 {refs}{prompt}
 Write the style brief as JSON:
-- crowd_share: the share of shots that should show the audience, 0 to 0.6
+- crowd_share: the share of shots that should show the audience, 0 to 0.35 (reactions land harder when they are
+  earned; a recap that bounces between stage and crowd feels mechanical)
 - open_with_room: whether to open on the venue/room before the people
 - roll_call: whether to open with a fast flash of performers' faces into the first drop
 - end_on: "crowd", "stage" or "room"
@@ -187,7 +188,7 @@ def apply_brief(style: dict, brief: dict) -> dict:
     """Fold Claude's brief into the style, keeping every value in a sane range."""
     style = dict(style)
     try:
-        share = float(np.clip(float(brief.get("crowd_share", 0.25)), 0.0, 0.6))
+        share = float(np.clip(float(brief.get("crowd_share", 0.25)), 0.0, 0.35))   # past a third it reads as a pattern
     except (TypeError, ValueError):
         share = 0.25
     style["crowd_every"] = 0 if share < 0.05 else max(1, int((1 - share) / share + 0.5 + 1e-9))

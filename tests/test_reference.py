@@ -52,9 +52,9 @@ class MeasureTests(unittest.TestCase):
 class BriefTests(unittest.TestCase):
     def test_apply_brief(self):
         style = reference.apply_brief(dict(reference.DEFAULT_STYLE), {
-            "crowd_share": 0.4, "open_with_room": False, "roll_call": False, "end_on": "stage",
+            "crowd_share": 0.6, "open_with_room": False, "roll_call": False, "end_on": "stage",
             "favor": ["hands raised in worship"], "avoid": ["empty seats"], "notes": "warm"})
-        self.assertEqual(style["crowd_every"], 2)                          # 40% crowd: one after every 1.5 stage
+        self.assertEqual(style["crowd_every"], 2)                          # capped at 35%: never a ping-pong
         self.assertFalse(style["open_room"])
         self.assertFalse(style["flash"])
         self.assertEqual(style["end_on"], "stage")

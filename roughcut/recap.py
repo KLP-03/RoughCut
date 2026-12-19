@@ -46,11 +46,13 @@ FINAL_SHOT = 0.9            # the closing shot (the crowd laugh before the end c
 LEAD_BEATS = 5              # beats of lead-in before the drop: room shots, then the roll call
 FLASH_BEATS = 2             # the roll call's length, ending on the drop
 FLASH_FRAMES = 2            # frames per face in the roll call
-REPEAT_GAP = 4              # the same person can come back, but not within this many shots
+REPEAT_GAP = 6              # the same person can come back, but not within this many shots
+REUSE_PENALTY = 2.0         # each earlier appearance of a person costs this much, so more of the lineup gets in
 MOVE_WEIGHT = 0.5           # how much a shot gains for the person moving (gestures, dancing), on a log scale
 TALK_MIN = 0.3              # a stage shot needs the performer speaking or singing at least this much (0 to 1)
 PERFORMER_GAP = 8           # a performer seen in the crowd stays at least this many shots from their stage shots
-PERFORMER_PENALTY = 4.0     # ...and such crowd shots are only used when there aren't enough others
+PERFORMER_PENALTY = 10.0    # ...and such crowd shots are only used when there aren't enough others
+GUEST_REPEAT_PENALTY = 10.0 # the same guests twice give away a small room: only when there's nothing else
 VARIETY = 0.35              # random nudge to each choice, so two runs (or two events) don't cut the same way
 EDGE_BONUS = 1.5            # "arrive late, leave early": a shot gains when its action is already going as it
                             # starts and still going as it ends
@@ -403,8 +405,9 @@ Each tile shows the whole frame with a close-up of the main face underneath (bla
 For every clip give:
 - kind: "stage" (a performer, speaker, preacher, singer or band), "crowd" (the audience), "room" (the venue, the
   sign, a wide establishing shot with no clear subject) or "other" (unusable: blurred, dark, floor, a mistake)
-- person: for stage clips, a short label for who it is (same person in the same clothes = the same label, across
-  clips); for crowd clips, a label for the people in it; "" for room and other
+- person: a short label for who is in it, and the exact same label every time the same person appears, across
+  all clips: for stage clips the performer; for crowd clips the most visible guest (same face, same clothes = same
+  label, even from another angle); "" for room and other
 - energy: 1 to 5, how lively the moment looks (big gestures, laughing, a packed room = high)
 - engaged: for crowd clips, true only if faces are clearly, visibly engaged in the moment, in whatever way fits
   the event: laughing, grinning big, cheering, clapping, dancing, singing along, hands raised, eyes closed in worship
@@ -501,20 +504,31 @@ def apply_tags(clips: list[dict], tags: list[dict]) -> None:
 # ---- the edit ----------------------------------------------------------------------------------------------------
 
 def slot_kinds(n: int, has_room: bool, has_crowd: bool, rooms: int = 1, crowd_every: int = CROWD_EVERY,
-               end_on: str = "crowd") -> list[str]:
-    """What each shot should be: the room first (`rooms` shots) if there are room shots, a crowd reaction after
-    every few stage shots, and how it ends (the crowd by default; the style can say stage or room)."""
-    kinds = []
-    run = 0
+               end_on: str = "crowd", rng=None) -> list[str]:
+    """What each shot should be: the room first (`rooms` shots) if there are room shots, crowd reactions among the
+    stage shots, and how it ends (the crowd by default; the style can say stage or room).
+
+    Reactions come about every `crowd_every` stage shots but never in a fixed rhythm: with a seed, each gap is drawn
+    a little shorter or longer, so the edit doesn't settle into comic, crowd, comic, crowd. There are always at
+    least two stage shots between reactions."""
+    every = max(2, crowd_every) if crowd_every else 0
+
+    def next_gap():
+        if rng is None:
+            return every
+        return int(rng.integers(max(2, every - 1), every + 3))
+
+    kinds, run = [], 0
+    gap = next_gap() if every else 0
     for i in range(n):
         if i < rooms and has_room:
             kinds.append("room")
         elif i == n - 1:
             kinds.append("crowd" if end_on == "crowd" and has_crowd else
                          "room" if end_on == "room" and has_room else "stage")
-        elif has_crowd and crowd_every and run >= crowd_every:
+        elif has_crowd and every and run >= gap and i < n - 3:
             kinds.append("crowd")
-            run = 0
+            run, gap = 0, next_gap()
         else:
             kinds.append("stage")
             run += 1
@@ -550,7 +564,7 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
     rooms = 2 if sum(c.get("kind") == "room" for c in usable) >= 2 and len(slots) > 8 else 1
     st = style or {}
     kinds = list(kinds or slot_kinds(len(slots), has["room"] and st.get("open_room", True), has["crowd"], rooms,
-                                     st.get("crowd_every", CROWD_EVERY), st.get("end_on", "crowd")))
+                                     st.get("crowd_every", CROWD_EVERY), st.get("end_on", "crowd"), rng))
     kinds = limit_crowd(kinds, sum(c.get("kind") == "crowd" for c in usable))
     used_ranges, uses = {}, {}
 
@@ -577,8 +591,10 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
         full = 0.3 * c.get("full", 3) if c.get("kind") in ("crowd", "room") else 0.0
         if c.get("performer"):
             penalty += PERFORMER_PENALTY   # a performer in the seats: only when there's nothing better
+        if c.get("kind") == "crowd" and uses.get(c.get("person") or c["name"], 0):
+            penalty += GUEST_REPEAT_PENALTY   # the same guests again: only when there's nothing better
         noise = rng.normal(0, VARIETY) if rng is not None else 0.0
-        return w, (0.6 * c.get("energy", 3) + w[1] + full - 0.8 * uses.get(c.get("person") or c["name"], 0)
+        return w, (0.6 * c.get("energy", 3) + w[1] + full - REUSE_PENALTY * uses.get(c.get("person") or c["name"], 0)
                    - penalty + noise)
 
     def clash(c, idx):
@@ -731,7 +747,7 @@ def build_edit(clips: list[dict], song: dict, s0: float, drop: float, length: fl
     marks = [main_start] + cuts + [end]
     main_slots = list(zip(marks, marks[1:]))
     main_kinds = slot_kinds(len(main_slots), has_room and not lead_slots, has_crowd, 1,
-                            st.get("crowd_every", CROWD_EVERY), st.get("end_on", "crowd"))
+                            st.get("crowd_every", CROWD_EVERY), st.get("end_on", "crowd"), rng)
     shots = sequence(clips, lead_slots + main_slots, lead_kinds + main_kinds, rng=rng, style=st)
     return sorted(shots + flash_shots, key=lambda x: x["song_start"])
 
@@ -805,7 +821,7 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
         cut: str = "auto", log: str = "auto", exposure: float = 1.0, max_minutes: float = 5.0, use_llm: bool = True,
         model: str | None = None, workers: int | None = None, render_video: bool = True, section: str = "drop",
         flash: bool = True, use_panns: bool = True, seed: int | None = None, references=None,
-        prompt: str = "") -> dict:
+        prompt: str = "", roll_call: bool = False) -> dict:
     import os
     from concurrent.futures import ThreadPoolExecutor
 
@@ -834,6 +850,10 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
     if references or (prompt or "").strip():
         print(f"Reading {len(references or [])} reference(s)" + (" and your direction" if (prompt or "").strip() else ""))
     style = reference.build_style(references or [], prompt, use_llm, work, model)
+    if roll_call:
+        style["flash"] = True        # asked for on the command line: it wins over the brief
+    if not flash:
+        style["flash"] = False
     if style["from"] != "defaults":
         print(f"  style: shots about {style['target']:.2f}s ({style['min_shot']:.2f} to {style['max_shot']:.2f}), "
               f"crowd every {style['crowd_every']} shot(s), {'a' if style['flash'] else 'no'} roll call, "
@@ -949,7 +969,9 @@ def main(argv=None):
                          "fixed beat grid")
     ap.add_argument("--section", choices=["drop", "loudest"], default="drop",
                     help="drop (default): open a bar before the song's first drop; loudest: the loudest stretch")
-    ap.add_argument("--no-flash", action="store_true", help="skip the roll call of comics into the drop")
+    ap.add_argument("--roll-call", action="store_true", help="always open with the roll call of performers into the "
+                    "drop, whatever the references and brief suggest")
+    ap.add_argument("--no-flash", action="store_true", help="never do the roll call")
     ap.add_argument("--reference", action="append", default=[], metavar="VIDEO",
                     help="a finished edit whose feel to follow (pace, structure, what it shows); repeat for more")
     ap.add_argument("--prompt", default="", help='your direction in words, e.g. "worship night: the worship '
@@ -971,7 +993,8 @@ def main(argv=None):
     run(a.inputs, a.song.strip() if not Path(a.song).exists() else a.song, out, a.length, a.start, a.end_card,
         a.cut, a.log, a.exposure, a.max_minutes, not a.no_llm, render_video=not a.no_render, section=a.section,
         flash=not a.no_flash, use_panns=not a.no_panns, seed=a.seed,
-        references=[r.strip() if not Path(r).exists() else r for r in a.reference], prompt=a.prompt)
+        references=[r.strip() if not Path(r).exists() else r for r in a.reference], prompt=a.prompt,
+        roll_call=a.roll_call)
 
 
 def stills_time(value: str) -> float:
