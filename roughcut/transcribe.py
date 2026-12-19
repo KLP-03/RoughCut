@@ -58,9 +58,12 @@ def transcribe(path: str, model_size: str = "small", language: str | None = None
     for seg in segments:
         text = seg.text.strip()
         if text:
-            item = {"id": len(out), "start": round(seg.start, 3), "end": round(seg.end, 3), "text": text,
-                    # Whisper's own confidence: low logprob / high no-speech means it may have made the line up
-                    "logprob": round(seg.avg_logprob, 3), "no_speech": round(seg.no_speech_prob, 3)}
+            item = {"id": len(out), "start": round(seg.start, 3), "end": round(seg.end, 3), "text": text}
+            # Whisper's own confidence: low logprob / high no-speech means it may have made the line up
+            if getattr(seg, "avg_logprob", None) is not None:
+                item["logprob"] = round(seg.avg_logprob, 3)
+            if getattr(seg, "no_speech_prob", None) is not None:
+                item["no_speech"] = round(seg.no_speech_prob, 3)
             if words:
                 item["words"] = [{"w": w.word.strip(), "start": round(w.start, 3), "end": round(w.end, 3),
                                   "p": round(w.probability, 3)}
@@ -104,9 +107,9 @@ def transcribe_window(path: str, start: float, end: float, model_size: str = "sm
     from faster_whisper import WhisperModel
 
     key = (model_size, device)
+    audio = load_audio(path, start=start, duration=end - start)  # read the audio first: no model load if it fails
     if key not in _MODELS:
         _MODELS[key] = WhisperModel(model_size, device=device, compute_type="auto")
-    audio = load_audio(path, start=start, duration=end - start)
     segments, _info = _MODELS[key].transcribe(audio, language=language, vad_filter=vad, word_timestamps=True,
                                                condition_on_previous_text=vad)
     out = []

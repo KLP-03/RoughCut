@@ -58,6 +58,8 @@ def write_captions(segs, clips, out: Path, video: str | None = None, model: str 
                 srt = words_to_srt(timed, c["start"], c["end"])
             except ImportError:
                 pass
+            except (SystemExit, Exception) as e:  # an unreadable clip must not stop the run: use line timings
+                print(f"  clip {i}: word-timed captions failed ({str(e).splitlines()[0] if str(e) else type(e).__name__}); using line timings")
         if srt is None:
             srt = to_srt(clip_segs, offset=c["start"])
         (out / "clips" / f"clip_{i:02d}.srt").write_text(srt)
