@@ -17,7 +17,10 @@ them (a whole batch). For each picked moment:
    are usually short and spread through the night), a reaction is borrowed from another audience shot, as editors
    do: picture only, the sound stays the real laugh. A borrowed shot never shows the comic who is on stage (Claude
    is shown the main angle to recognise them); shots from the same set's audience come first, shots showing another
-   of the night's performers last, and no one reacts twice in one clip. --synced-only turns this off.
+   of the night's performers last, and no one reacts twice in one clip. The borrowed reaction is matched to the
+   laugh: a big laugh gets someone laughing hard, a small one a grin (Claude's read of the shot, plus the laughter
+   the b-cam itself heard). The same audience member isn't used in two picks in a row, and is used sparingly
+   overall. --synced-only turns borrowing off.
 4. Output. A vertical preview of every moment (main audio throughout, or the board with the room under it), and a
    Resolve script that builds each one as a timeline: roughcut's cut on V1, the main angle and every synced b-cam
    angle stacked below it (switched off) so you can re-cut by hand, the audio on A1, laugh markers.
@@ -51,7 +54,10 @@ BCAM_MIN, BCAM_MAX = 1.5, 4.0
 MIN_SHOT = 0.8                # no main-angle sliver shorter than this between two cutaways
 CHEAT_SAME_SET = 3.0          # a borrowed reaction from the same set's audience is preferred over another set's
 CHEAT_PERFORMER = 10.0        # avoid borrowing a reaction shot that shows one of the night's performers
-REUSE = 2.0                   # per earlier use of the same b-cam clip, across all of a set's picks
+REUSE = 2.0                   # per earlier use of the same audience member, across all the picks
+BACK_TO_BACK = 20.0           # the same audience member as in the pick before: only if there's nothing else
+MATCH_WEIGHT = 8.0            # how much a borrowed reaction should match the size of the laugh it covers
+SIZE_LEVEL = {"small": 0.25, "medium": 0.55, "big": 0.85}
 ROOM_UNDER = 0.35             # with a board feed: the main camera's room sound under it...
 ROOM_LAUGH = 0.85             # ...lifted during audience shots
 
@@ -182,22 +188,53 @@ def quality(cam: dict, a: float, b: float) -> float:
     return float(np.mean([r["score"] for r in rows])) if rows else 0.0
 
 
-def cheat_window(c: dict, length: float) -> float | None:
-    """Where to take a borrowed reaction of `length` seconds from b-cam clip c: around the moment Claude saw the
-    faces react (or its best frame), inside the clip. None if the clip is too short."""
+def who(c: dict) -> str:
+    """Who is in a b-cam clip: Claude's label for the most visible person (the same label across clips), or the
+    clip itself when there's no label."""
+    return label_key(c.get("person")) or c["name"]
+
+
+def joke_level(lg: dict) -> float:
+    """How big a laugh is, 0 to 1, from comedy mode's size (judged against the rest of that set)."""
+    return SIZE_LEVEL.get(lg.get("size"), 0.55)
+
+
+def reaction_level(c: dict, cam_in: float, length: float) -> float:
+    """How big the reaction in [cam_in, cam_in + length] of a b-cam clip looks and sounds, 0 to 1: Claude's energy
+    for the shot (a grin is low, laughing hard is high), with the clip's own laughter there when it was heard."""
+    energy = (min(5, max(1, c.get("energy", 3))) - 1) / 4
+    rows = [r for r in c.get("rows", []) if cam_in - 0.25 <= r["t"] <= cam_in + length + 0.25]
+    heard = [r["laugh"] for r in rows if "laugh" in r]
+    if not heard or not c.get("heard"):
+        return energy
+    return 0.5 * energy + 0.5 * min(1.0, max(heard) / 0.6)
+
+
+def cheat_windows(c: dict, length: float) -> list[float]:
+    """Where a borrowed reaction of `length` seconds could come from in b-cam clip c: around the moment Claude saw
+    (its most reactive frame), and around the loudest laugh the clip itself heard. Empty if the clip is too short."""
     if c["duration"] < length + 0.2:
-        return None
-    at = c.get("seen_t", c["duration"] / 2)
-    return round(min(max(at - 0.4 * length, 0.1), c["duration"] - length - 0.1), 3)
+        return []
+    starts = [c.get("seen_t", c["duration"] / 2)]
+    heard = [r for r in c.get("rows", []) if r.get("laugh", 0) > 0.3]
+    if heard:
+        starts.append(max(heard, key=lambda r: r["laugh"])["t"])
+    return sorted({round(min(max(at - 0.4 * length, 0.1), c["duration"] - length - 0.1), 3) for at in starts})
 
 
-def cheat_quality(c: dict, cam_in: float, length: float, master: str | None) -> float:
+def cheat_score(c: dict, cam_in: float, length: float, target: float, master: str | None, used: dict,
+                avoid: set) -> float | None:
+    """How good a borrowed reaction is for a laugh of size `target`, or None if the shot isn't usable there."""
     rows = [r for r in c.get("rows", []) if cam_in - 0.25 <= r["t"] <= cam_in + length + 0.25]
     q = float(np.mean([r["score"] for r in rows])) if rows else 0.0
     if q <= 0:
-        return 0.0
-    return q + c.get("energy", 3) + (CHEAT_SAME_SET if master and c.get("master") == master else 0.0) \
-        - (CHEAT_PERFORMER if c.get("performer") else 0.0)
+        return None
+    return (0.1 * min(q, 30.0)
+            - MATCH_WEIGHT * abs(reaction_level(c, cam_in, length) - target)
+            + (CHEAT_SAME_SET if master and c.get("master") == master else 0.0)
+            - (CHEAT_PERFORMER if c.get("performer") else 0.0)
+            - REUSE * used.get(who(c), 0)
+            - (BACK_TO_BACK if who(c) in avoid else 0.0))
 
 
 def label_key(label) -> str:
@@ -215,18 +252,21 @@ def borrowable(pool: list[dict], comic: str | None) -> list[dict]:
 
 
 def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: list[dict],
-             pool: list[dict] | None = None, used: dict | None = None, master: str | None = None) -> list[dict]:
+             pool: list[dict] | None = None, used: dict | None = None, master: str | None = None,
+             avoid: set | None = None) -> list[dict]:
     """The edit of one moment, as back-to-back pieces {t0, t1, angle} in moment time, angle "main" or a b-cam clip
     name. Times of laughs and pauses are relative to the moment's start. cams are the b-cam clips synced over this
     moment. pool holds audience shots from anywhere: when no synced audience shot covers a laugh, a reaction is
-    borrowed from the pool (picture only; the sound stays the real laugh), as editors do. used counts each clip's
-    uses so far, shared across a set's picks."""
+    borrowed from the pool (picture only; the sound stays the real laugh), as editors do: one whose reaction is about
+    as big as the laugh, from someone not seen in the pick before (avoid) and not seen often (used, by person, shared
+    across the picks)."""
     crowd = [c for c in cams if c.get("kind") == "crowd" and c.get("engaged", True)]
     stage = [c for c in cams if c.get("kind", "stage") == "stage"]
     pool = [c for c in (pool or []) if c.get("kind") == "crowd" and c.get("engaged", True)]
     cuts = []                                           # (t0, t1, cam, cam_in or None when synced)
     used = {} if used is None else used
-    here = set()                                        # clips already in this moment: no one reacts twice
+    avoid = avoid or set()
+    here = set()                                        # people already in this moment: no one reacts twice
 
     def free(a, b):
         return all(b <= x0 or a >= x1 for x0, x1, *_ in cuts)
@@ -235,27 +275,29 @@ def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: lis
     for lg in sorted(laughs, key=lambda l: -l.get("score", 0)):
         a = lg["start"] + CROWD_IN
         b = min(lg["end"] - CROWD_OUT, a + CROWD_MAX)
-        if b - a < CROWD_MIN or a < OPEN_MAIN or b > duration - 0.1 or not free(a - MIN_SHOT, b + MIN_SHOT):
+        if duration - b < MIN_SHOT:
+            b = duration                                # no sliver of the comic at the end: end on the laugh
+        if b - a < CROWD_MIN or a < OPEN_MAIN or a > duration - CROWD_MIN or not free(a - MIN_SHOT, b + MIN_SHOT):
             continue
         options = [c for c in crowd if c["from_t"] <= a and c["to_t"] >= b and quality(c, a, b) > 0]
         if options:
-            c = max(options, key=lambda c: quality(c, a, b) - REUSE * used.get(c["name"], 0))
+            c = max(options, key=lambda c: quality(c, a, b) - REUSE * used.get(who(c), 0))
             cuts.append((round(a, 3), round(b, 3), c, None))
         else:
-            best, best_q = None, 0.0
+            best, best_q = None, None
             for c in pool:
-                cam_in = cheat_window(c, b - a)
-                if c["name"] in here or cam_in is None:
+                if who(c) in here:
                     continue
-                q = cheat_quality(c, cam_in, b - a, master) - REUSE * used.get(c["name"], 0)
-                if q > best_q:
-                    best, best_q = (c, cam_in), q
+                for cam_in in cheat_windows(c, b - a):
+                    q = cheat_score(c, cam_in, b - a, joke_level(lg), master, used, avoid)
+                    if q is not None and (best_q is None or q > best_q):
+                        best, best_q = (c, cam_in), q
             if not best:
                 continue
             c = best[0]
             cuts.append((round(a, 3), round(b, 3), c, best[1]))
-        used[c["name"]] = used.get(c["name"], 0) + 1
-        here.add(c["name"])
+        used[who(c)] = used.get(who(c), 0) + 1
+        here.add(who(c))
 
     # b-cam angles of the performer on longer stretches, from one pause between sentences to another
     for p in sorted(pauses):
@@ -269,17 +311,17 @@ def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: lis
                 continue
             options = [c for c in stage if c["from_t"] <= p and c["to_t"] >= q and quality(c, p, q) > 0]
             if options:
-                c = max(options, key=lambda c: quality(c, p, q) - REUSE * used.get(c["name"], 0))
+                c = max(options, key=lambda c: quality(c, p, q) - REUSE * used.get(who(c), 0))
                 cuts.append((round(p, 3), round(q, 3), c, None))
-                used[c["name"]] = used.get(c["name"], 0) + 1
-                here.add(c["name"])
+                used[who(c)] = used.get(who(c), 0) + 1
+                here.add(who(c))
                 break
 
     pieces, t = [], 0.0
     for a, b, c, cam_in in sorted(cuts, key=lambda x: x[0]):
         if a - t > 1e-3:
             pieces.append({"t0": round(t, 3), "t1": a, "angle": "main"})
-        pieces.append({"t0": a, "t1": b, "angle": c["name"], "kind": c.get("kind", "stage"),
+        pieces.append({"t0": a, "t1": b, "angle": c["name"], "kind": c.get("kind", "stage"), "who": who(c),
                        "cam_in": round(a + c["shift"], 3) if cam_in is None else cam_in, "synced": cam_in is None})
         t = b
     if duration - t > 1e-3:
@@ -532,7 +574,7 @@ def pauses_in(folder: Path, start: float, end: float) -> list[float]:
 
 def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = True, log: str = "auto",
         exposure: float = 1.0, max_minutes: float = 5.0, render_video: bool = True, model: str | None = None,
-        borrow: bool = True) -> dict:
+        borrow: bool = True, use_panns: bool = True) -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
     out = Path(out)
@@ -590,6 +632,16 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
     print(f"Scoring {len(needed)} b-cam clip(s)" + ("" if borrow else " that cover a moment"))
     with ThreadPoolExecutor(max(2, min(6, (os.cpu_count() or 4) // 2))) as ex:
         looked = dict(ex.map(look, needed.items()))
+    from . import laughs as laugh_model
+    panns = use_panns and laugh_model._panns_available()
+    print(f"Listening to each b-cam clip for laughter ({'PANNS' if panns else 'loudness only: no laughter, so a '
+          'borrowed reaction is matched to the laugh by how it looks alone'})")
+    for i, c in enumerate(looked.values(), 1):
+        audio = recap.clip_audio(c["video"], work / "scan", panns)
+        recap.attach_audio(c["rows"], audio)
+        c["heard"] = audio.get("by") == "PANNS"
+        print(f"\r  {i}/{len(looked)}", end="", flush=True)
+    print()
     labeled = list(looked.values())
     framing_at = {}                                     # (set, pick start) -> where the comic is in the main angle
 
@@ -603,7 +655,8 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
     if use_llm and labeled:
         frames = []
         for c in labeled:
-            top = max(c["rows"], key=lambda r: r["score"]) if c["rows"] else {"t": c["duration"] / 2}
+            top = (max(c["rows"], key=lambda r: r["score"] + 4.0 * r.get("laugh", 0.0)) if c["rows"]
+                   else {"t": c["duration"] / 2})                  # Claude sees the most reactive moment
             c["seen_t"], c["box"] = top["t"], top.get("box")
             frames.append(stills.grab(c["video"], top["t"], 960, c["cube"]))
         # one stage tile per set: the comic on the main angle, so Claude can spot them in an audience shot
@@ -648,12 +701,12 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
     if borrow:
         print(f"  {len(pool)} audience shot(s) with visible reactions can be borrowed for laughs no synced shot covers")
     summary = {"sets": {}}
+    used, last = {}, set()                              # across all picks, in order: who was shown, and in the last one
     for k, s in sets.items():
         media = probe(s["source"])
         set_out = out / k
         set_out.mkdir(parents=True, exist_ok=True)
         moments = []
-        used = {}
         set_pool = borrowable(pool, comics.get(k))
         if borrow and len(set_pool) < len(pool):
             print(f"  {k}: {len(pool) - len(set_pool)} audience shot(s) not borrowed: "
@@ -668,7 +721,8 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
             laughs = [dict(lg, start=round(lg["start"] - pick["start"], 3), end=round(lg["end"] - pick["start"], 3))
                       for lg in pick.get("laughs", []) if pick["start"] <= lg["start"] < pick["end"]]
             pieces = plan_cut(dur, laughs, pauses_in(s["folder"], pick["start"], pick["end"]), list(cams.values()),
-                              set_pool, used, k)
+                              set_pool, used, k, last)
+            last = {p["who"] for p in pieces if p.get("kind") == "crowd"}
             lookup = dict({c["name"]: c for c in set_pool}, **cams)
             cx = comic_x(k, pick)
             pick = dict(pick, main_cx=cx)
@@ -713,13 +767,14 @@ def main(argv=None):
     ap.add_argument("--exposure", type=float, default=1.0)
     ap.add_argument("--no-llm", action="store_true", help="no Claude labels: b-cam clips are all stage angles")
     ap.add_argument("--no-render", action="store_true", help="write the plans and Resolve script only")
+    ap.add_argument("--no-panns", action="store_true", help="don't listen for laughter in the b-cam clips")
     ap.add_argument("--synced-only", action="store_true", help="only cut to audience shots synced to that laugh; "
                     "don't borrow reactions from elsewhere in the night")
     a = ap.parse_args(argv)
     first = Path(a.inputs[0])
     out = Path(a.out) if a.out else first.parent / f"{first.name}_multicam"
     run(a.inputs, a.bcam, out, a.board, not a.no_llm, a.log, a.exposure, render_video=not a.no_render,
-        borrow=not a.synced_only)
+        borrow=not a.synced_only, use_panns=not a.no_panns)
 
 
 if __name__ == "__main__":

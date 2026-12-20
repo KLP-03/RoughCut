@@ -101,6 +101,11 @@ class CutTests(unittest.TestCase):
         for x, y in zip(pieces, pieces[1:]):
             self.assertAlmostEqual(x["t1"], y["t0"])
 
+    def test_laugh_near_the_end_runs_to_the_end(self):
+        pieces = multicam.plan_cut(20.0, [{"start": 18.0, "end": 19.9, "score": 5}], [], self.cams())
+        self.assertEqual(pieces[-1]["kind"], "crowd")
+        self.assertEqual(pieces[-1]["t1"], 20.0)
+
     def test_short_laugh_or_one_at_the_top_stays_on_the_comic(self):
         laughs = [{"start": 0.2, "end": 2.0, "score": 5}, {"start": 8.0, "end": 8.7, "score": 5}]
         pieces = multicam.plan_cut(20.0, laughs, [], self.cams())
@@ -145,6 +150,32 @@ class CutTests(unittest.TestCase):
                    "rows": [{"t": t / 2, "score": 10.0} for t in range(50)]}]
         pieces = multicam.plan_cut(20.0, laughs[:1], [], synced, pool, {}, "A")
         self.assertEqual([p["angle"] for p in pieces if p.get("kind") == "crowd"], ["real"])
+
+    def crowd_shot(self, name, person, energy, laugh=None):
+        rows = [{"t": t / 2, "score": 50.0} | ({"laugh": laugh} if laugh is not None else {}) for t in range(20)]
+        return {"name": name, "kind": "crowd", "engaged": True, "duration": 10.0, "seen_t": 4.0, "master": "A",
+                "person": person, "energy": energy, "rows": rows, "heard": laugh is not None}
+
+    def test_borrowed_reaction_matches_the_laugh(self):
+        pool = [self.crowd_shot("grin", "man in cap", 2, 0.05), self.crowd_shot("howl", "woman in leather", 5, 0.8)]
+        big = multicam.plan_cut(20.0, [{"start": 8.0, "end": 10.5, "size": "big"}], [], [], pool, {}, "A")
+        small = multicam.plan_cut(20.0, [{"start": 8.0, "end": 10.5, "size": "small"}], [], [], pool, {}, "A")
+        self.assertEqual([p["angle"] for p in big if p.get("kind")], ["howl"])
+        self.assertEqual([p["angle"] for p in small if p.get("kind")], ["grin"])
+
+    def test_same_audience_member_not_in_two_picks_in_a_row(self):
+        pool = [self.crowd_shot("w1", "woman in leather", 5), self.crowd_shot("w2", "Woman in  leather", 5),
+                self.crowd_shot("m", "man in cap", 3)]
+        laugh = [{"start": 8.0, "end": 10.5, "size": "big"}]
+        used, last = {}, set()
+        names = []
+        for _ in range(3):
+            pieces = multicam.plan_cut(20.0, laugh, [], [], pool, used, "A", last)
+            names.append([p["angle"] for p in pieces if p.get("kind")][0])
+            last = {p["who"] for p in pieces if p.get("kind") == "crowd"}
+        self.assertEqual(names[0][0], "w")                         # the best match first
+        self.assertEqual(names[1], "m")                            # not the same woman (from either clip) next
+        self.assertEqual(names[2][0], "w")
 
     def test_never_borrows_the_comic_on_stage(self):
         pool = [{"name": "a", "performer": "Comic in grey sweatshirt"}, {"name": "b", "performer": ""},
