@@ -96,6 +96,23 @@ roughcut sets_folder/ --comedy        # every video in the folder, each in its o
 
 Comedy mode defaults to 3 clips of 15 to 60 seconds with center framing. Laugh scores are cached in `laughs.json`, so `--laugh-threshold 0.3` (default 0.2) re-runs in seconds. A file that fails in a batch is reported, and the rest carry on.
 
+### Multicam mode
+
+Comedy mode picks the bits; multicam mode cuts each one between cameras, the way an editor would: the main angle, the b-cam's view of the comic from the audience, and the audience laughing at that exact joke.
+
+```bash
+roughcut multicam "Comedy Sets_roughcut" --bcam "/path/to/bcam clips"
+roughcut multicam "Comedy Sets_roughcut" --bcam bcam/ --board board.wav   # with a board feed
+```
+
+- **Sync by sound.** Every b-cam clip's audio is matched against the main recordings (both hear the room), to within a hundredth of a second. A clip shot during a break matches nothing and is left out. A crowd shot far from the speakers can match weakly; it still counts when it lands exactly between the b-cam clips recorded just before and after it, since cameras number their clips in order. The results are saved in `_work/sync.json`.
+- **Labels.** Claude looks at each b-cam clip that covers a pick: the comic, the audience, or the room, and whether the faces in an audience shot are visibly reacting. Without Claude (`--no-llm`), every b-cam clip is treated as a comic angle and no audience shots are used.
+- **The cut.** Each pick opens on the main angle. During a laugh it cuts to an engaged audience shot (in after the laugh starts, out before it dies), showing the real reaction to that joke. On a long stretch without laughs it cuts to a b-cam angle of the comic, from one pause between sentences to another. The cut never leaves a sliver of the main angle between two cutaways.
+- **Sound.** The main recording's audio by default. With `--board`, the board feed is the dialogue and the main camera's sound sits under it as the room, raised during audience shots so the laughs come through. The board is synced by sound too: one file for the whole night or one per set.
+- **Output.** For each set: `NN_multicam.mp4` (a 1080x1920 preview of each pick), `multicam.json` (the plan) and `resolve_multicam_timelines.py`. In Resolve, each pick becomes a vertical timeline. V1 is roughcut's cut. V2 holds the whole main angle, and V3 and up hold each b-cam angle, synced and switched off, so you can swap any shot by hand. Audio is on A1 (with the board, the room is on A2). Laughs are yellow markers. Log b-cam footage gets the S-Log3 LUT, as in recap mode.
+
+B-cam clips longer than 5 minutes are skipped, as in recap mode. Your footage is only read.
+
 ### Stills finder
 
 Pulls the best photos out of event b-roll, ready to post: sharp faces, open eyes, no mid-swing hands.
@@ -162,7 +179,7 @@ Resolve creates a bin with one 1080x1920 timeline per clip, named with its numbe
 python -m unittest discover -s tests
 ```
 
-The tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and end-to-end runs. Comedy mode's tests use synthetic audio and fake laugh events, so no model is downloaded: event thresholding and merging, laugh-to-line matching, end extension and its cap, the comedy ranking, a fake PANNS model, a batch with a broken file, and a full run. The stills finder's tests use made-up pictures and small test videos made by ffmpeg: sharp beats blurred, exposure penalties, log detection, keyframe scanning, the close look finding the sharp frame, movement, near-duplicates, Claude's pick mocked (with a top-up and a fallback), and full runs. Recap mode's tests use synthetic click-track songs and small ffmpeg test videos: downbeats, skipping a quiet intro, cut points that stay on the beat, shot windows, finding the first drop, cuts on the drum hits, movement that ignores camera shake, the roll call, talking and reactions from the audio, punchlines before reactions, arrive late and leave early, performers in the crowd spaced away from their stage shots, seeds, the sequencing rules (room first, the repeat gap, a crowd laugh last, gapless), Claude's labels mocked, and full renders with an end card.
+The tests cover timecode math at common frame rates, clip selection rules, validation of Claude's picks and the fallbacks when Claude is unavailable, face filtering and camera matching, the Resolve unit conversion (from the calibration measurements), and end-to-end runs. Comedy mode's tests use synthetic audio and fake laugh events, so no model is downloaded: event thresholding and merging, laugh-to-line matching, end extension and its cap, the comedy ranking, a fake PANNS model, a batch with a broken file, and a full run. The stills finder's tests use made-up pictures and small test videos made by ffmpeg: sharp beats blurred, exposure penalties, log detection, keyframe scanning, the close look finding the sharp frame, movement, near-duplicates, Claude's pick mocked (with a top-up and a fallback), and full runs. Recap mode's tests use synthetic click-track songs and small ffmpeg test videos: downbeats, skipping a quiet intro, cut points that stay on the beat, shot windows, finding the first drop, cuts on the drum hits, movement that ignores camera shake, the roll call, talking and reactions from the audio, punchlines before reactions, arrive late and leave early, performers in the crowd spaced away from their stage shots, seeds, the sequencing rules (room first, the repeat gap, a crowd laugh last, gapless), Claude's labels mocked, and full renders with an end card. Multicam mode's tests use synthetic speech-like sound: syncing clips into the right recording (and leaving out one from a break), the camera-order rule for weak matches, audience shots that arrive late and leave early on the laugh, b-cam angles between sentences, unengaged crowds skipped, a board feed synced, and a full run to a vertical preview and a Resolve script.
 
 ## Roadmap
 

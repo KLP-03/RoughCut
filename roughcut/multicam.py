@@ -1,0 +1,605 @@
+"""Multicam mode: turn picked moments into edits that cut between the main camera and synced b-cam angles.
+
+    roughcut multicam PICKS_FOLDER --bcam BCAM_FOLDER [--board BOARD_AUDIO] [-o OUT]
+
+PICKS_FOLDER is a roughcut output folder with a clips.json (comedy mode's picks, or clips mode's), or a folder of
+them (a whole batch). For each picked moment:
+
+1. Sync. Every b-cam clip's audio is matched against the main recording (the sound of the room is in both), so
+   roughcut knows exactly where each b-cam angle sits in the show. A clip shot between sets doesn't match anything
+   and is left out.
+2. Coverage. The b-cam angles that overlap the moment: the performer from the audience, or the audience itself.
+   Claude labels each (stage, crowd, room) and says whether the faces in a crowd shot are engaged.
+3. The cut. It opens on the main angle; stays on the performer through the setup and the line; cuts to the
+   audience during each laugh, in after the laugh has started and out before it dies (the reaction is the real one,
+   synced to that joke); comes back to the performer; and on longer stretches cuts to a b-cam angle of the
+   performer at a pause between sentences, for variety.
+4. Output. A vertical preview of every moment (main audio throughout, or the board with the room under it), and a
+   Resolve script that builds each one as a timeline: roughcut's cut on V1, the main angle and every synced b-cam
+   angle stacked below it (switched off) so you can re-cut by hand, the audio on A1, laugh markers.
+
+The source footage is only read.
+"""
+import argparse
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from . import recap, stills
+
+SYNC_RATE = 8000
+SYNC_HOP = 80                 # samples per feature frame: 100 frames a second
+SYNC_Z = 8.0                  # a match this far above all other positions is clear...
+SYNC_RATIO = 1.45             # ...as is one this much stronger than the next best spot
+RESCUE_Z = 5.0                # a weaker match that fits exactly between its neighbours (see place_clips)
+SYNC_VERSION = 2
+MIN_OVERLAP = 1.0             # a b-cam clip must cover at least this much of a moment to be useful
+
+OPEN_MAIN = 1.5               # the first seconds stay on the main angle (it sets up who and where)
+CROWD_IN = 0.3                # arrive late: cut to the audience this long after the laugh starts
+CROWD_OUT = 0.15              # leave early: back to the performer this long before the laugh ends
+CROWD_MIN, CROWD_MAX = 0.6, 2.4
+BCAM_AFTER = 6.0              # a b-cam angle of the performer once the main angle has run this long
+BCAM_MIN, BCAM_MAX = 1.5, 4.0
+MIN_SHOT = 0.8                # no main-angle sliver shorter than this between two cutaways
+ROOM_UNDER = 0.35             # with a board feed: the main camera's room sound under it...
+ROOM_LAUGH = 0.85             # ...lifted during audience shots
+
+
+# ---- sync ---------------------------------------------------------------------------------------------------------
+
+def audio_features(path: str) -> np.ndarray:
+    """A loudness pattern of the sound, a hundred values a second, flattened so that the same moment recorded by two
+    cameras (one near the speaker, one in the room) looks alike: the slow level is removed, the rises and falls
+    of speech and laughter remain."""
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar",
+                          str(SYNC_RATE), "-f", "f32le", "-"], capture_output=True, stdin=subprocess.DEVNULL).stdout
+    y = np.frombuffer(raw, np.float32)
+    if len(y) < SYNC_HOP * 50:
+        return np.zeros(0, np.float32)
+    y = np.diff(y, prepend=0.0)                         # tilts toward speech, away from rumble
+    n = len(y) // SYNC_HOP
+    e = np.log(np.square(y[:n * SYNC_HOP]).reshape(n, SYNC_HOP).mean(1) + 1e-9)
+    e = e - np.convolve(e, np.ones(50) / 50, mode="same")
+    return ((e - e.mean()) / (e.std() + 1e-9)).astype(np.float32)
+
+
+def best_offset(master: np.ndarray, clip: np.ndarray) -> tuple[float, float, float]:
+    """Where clip sits inside master (seconds), and two measures of how clearly: z (the best match against all
+    positions) and ratio (the best match against the best one at least a second away)."""
+    if len(clip) == 0 or len(clip) > len(master):
+        return 0.0, 0.0, 0.0
+    n = 1 << int(np.ceil(np.log2(len(master) + len(clip))))
+    corr = np.fft.irfft(np.fft.rfft(master, n) * np.conj(np.fft.rfft(clip, n)), n)[:len(master) - len(clip) + 1]
+    i = int(np.argmax(corr))
+    z = float((corr[i] - np.median(corr)) / (corr.std() + 1e-9))
+    away = np.concatenate([corr[:max(0, i - 100)], corr[i + 100:]])
+    ratio = float(corr[i] / away.max()) if len(away) and away.max() > 0 else 9.9
+    return i * SYNC_HOP / SYNC_RATE, z, ratio
+
+
+def confident(z: float, ratio: float) -> bool:
+    return z >= SYNC_Z or ratio >= SYNC_RATIO
+
+
+def place_clips(names: list[str], scores: dict[str, dict[str, tuple]], durations: dict[str, float]) -> dict[str, dict]:
+    """Decide where each clip goes. A clear match counts on its own. A weak one (a crowd shot far from the speakers,
+    say) still counts when its best spot in a recording sits exactly in the gap between the clips recorded just
+    before and just after it, in the same recording: cameras number their clips in order."""
+    found = {}
+    for n in names:
+        best = max(scores[n].items(), key=lambda kv: kv[1][1], default=None)
+        if best and confident(best[1][1], best[1][2]):
+            found[n] = {"master": best[0], "offset": round(best[1][0], 3), "z": round(best[1][1], 1), "by": "sound"}
+    order = sorted(names)
+    for i, n in enumerate(order):
+        if n in found:
+            continue
+        prev = next((found[m] | {"name": m} for m in reversed(order[:i]) if m in found), None)
+        nxt = next((found[m] | {"name": m} for m in order[i + 1:] if m in found), None)
+        if not prev or not nxt or prev["master"] != nxt["master"] or prev["master"] not in scores[n]:
+            continue
+        off, z, ratio = scores[n][prev["master"]]
+        if z >= RESCUE_Z and prev["offset"] + durations[prev["name"]] - 1 <= off and off + durations[n] <= nxt["offset"] + 1:
+            found[n] = {"master": prev["master"], "offset": round(off, 3), "z": round(z, 1), "by": "order"}
+    return found
+
+
+def sync(masters: dict[str, str], cams: list[str], cache: Path) -> dict[str, dict]:
+    """Each b-cam clip's place: {clip name: {"master", "offset" (seconds into it), "z", "by", "path", "duration"}},
+    only for clips that matched. Results are saved, so a rerun skips the listening."""
+    cache = Path(cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / "sync.json"
+
+    def key(p):
+        st = os.stat(p)
+        return f"{Path(p).name}:{st.st_size}:{round(st.st_mtime)}"
+
+    want = {"masters": sorted(key(p) for p in masters.values()), "cams": sorted(key(p) for p in cams),
+            "version": SYNC_VERSION}
+    try:
+        saved = json.loads(path.read_text())
+        if saved.get("key") == want:
+            return saved["sync"]
+    except (OSError, ValueError):
+        pass
+    feats = {name: audio_features(p) for name, p in masters.items()}
+    by_name = {Path(p).name: str(p) for p in cams}
+    scores, durations = {}, {}
+    for n, p in by_name.items():
+        f = audio_features(p)
+        durations[n] = len(f) * SYNC_HOP / SYNC_RATE
+        scores[n] = {m: best_offset(mf, f) for m, mf in feats.items() if 0 < len(f) <= len(mf)}
+    found = place_clips(list(by_name), scores, durations)
+    for n, v in found.items():
+        v.update(path=by_name[n], duration=round(durations[n], 3))
+    path.write_text(json.dumps({"key": want, "sync": found}, indent=1))
+    return found
+
+
+def board_shifts(board: str, masters: dict[str, str]) -> dict[str, float]:
+    """For each recording the board feed overlaps: board time = recording time + shift. Works whichever is longer
+    (one board file for the whole night, or one per set)."""
+    bf = audio_features(board)
+    out = {}
+    for k, src in masters.items():
+        mf = audio_features(src)
+        off, z, ratio = best_offset(bf, mf) if len(mf) <= len(bf) else best_offset(mf, bf)
+        if confident(z, ratio):
+            out[k] = off if len(mf) <= len(bf) else -off
+    return out
+
+
+# ---- the cut --------------------------------------------------------------------------------------------------------
+
+def covering(start: float, end: float, master: str, synced: dict[str, dict]) -> list[dict]:
+    """The synced b-cam clips that overlap [start, end] of the master, each with where the moment begins in it."""
+    out = []
+    for name, s in synced.items():
+        if s["master"] != master:
+            continue
+        a, b = max(start, s["offset"]), min(end, s["offset"] + s["duration"])
+        if b - a >= MIN_OVERLAP:
+            out.append(dict(s, name=name, from_t=round(a - start, 3), to_t=round(b - start, 3),
+                            shift=round(start - s["offset"], 3)))   # cam time = moment time + shift
+    return sorted(out, key=lambda c: c["from_t"])
+
+
+def quality(cam: dict, a: float, b: float) -> float:
+    """How usable a b-cam clip is over [a, b] of the moment: the mean of its scan scores there (sharp, exposed)."""
+    rows = [r for r in cam.get("rows", []) if a + cam["shift"] - 0.25 <= r["t"] <= b + cam["shift"] + 0.25]
+    return float(np.mean([r["score"] for r in rows])) if rows else 0.0
+
+
+def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: list[dict]) -> list[dict]:
+    """The edit of one moment, as back-to-back pieces {t0, t1, angle} in moment time, angle "main" or a b-cam clip
+    name. Times of laughs and pauses are relative to the moment's start."""
+    crowd = [c for c in cams if c.get("kind") == "crowd" and c.get("engaged", True)]
+    stage = [c for c in cams if c.get("kind", "stage") == "stage"]
+    cuts = []                                           # (t0, t1, cam)
+    used = {}
+
+    def free(a, b):
+        return all(b <= x0 or a >= x1 for x0, x1, _ in cuts)
+
+    # audience shots on the laughs: the real reaction, in late and out early
+    for lg in sorted(laughs, key=lambda l: -l.get("score", 0)):
+        a = lg["start"] + CROWD_IN
+        b = min(lg["end"] - CROWD_OUT, a + CROWD_MAX)
+        if b - a < CROWD_MIN or a < OPEN_MAIN or b > duration - 0.1 or not free(a - MIN_SHOT, b + MIN_SHOT):
+            continue
+        options = [c for c in crowd if c["from_t"] <= a and c["to_t"] >= b and quality(c, a, b) > 0]
+        if options:
+            c = max(options, key=lambda c: quality(c, a, b) - 2.0 * used.get(c["name"], 0))
+            cuts.append((round(a, 3), round(b, 3), c))
+            used[c["name"]] = used.get(c["name"], 0) + 1
+
+    # b-cam angles of the performer on longer stretches, from one pause between sentences to another
+    for p in sorted(pauses):
+        if p < OPEN_MAIN:
+            continue
+        main_from = max([x1 for x0, x1, _ in cuts if x1 <= p] or [0.0])   # the main angle has run since here
+        if p - main_from < BCAM_AFTER:
+            continue
+        for q in sorted((q for q in pauses if BCAM_MIN <= q - p <= BCAM_MAX), key=lambda q: abs((q - p) - 2.5)):
+            if q > duration - 0.3 or not free(p - MIN_SHOT, q + MIN_SHOT):
+                continue
+            options = [c for c in stage if c["from_t"] <= p and c["to_t"] >= q and quality(c, p, q) > 0]
+            if options:
+                c = max(options, key=lambda c: quality(c, p, q) - 2.0 * used.get(c["name"], 0))
+                cuts.append((round(p, 3), round(q, 3), c))
+                used[c["name"]] = used.get(c["name"], 0) + 1
+                break
+
+    pieces, t = [], 0.0
+    for a, b, c in sorted(cuts, key=lambda x: x[0]):
+        if a - t > 1e-3:
+            pieces.append({"t0": round(t, 3), "t1": a, "angle": "main"})
+        pieces.append({"t0": a, "t1": b, "angle": c["name"], "kind": c.get("kind", "stage"),
+                       "cam_in": round(a + c["shift"], 3)})
+        t = b
+    if duration - t > 1e-3:
+        pieces.append({"t0": round(t, 3), "t1": round(duration, 3), "angle": "main"})
+    return pieces
+
+
+def main_framing(source: str, start: float, end: float) -> float:
+    """Where to center the vertical crop of the main (landscape) angle for this moment: on the performer's face
+    when one is found, else the middle. (A two-person stack isn't used here: the b-cam angles carry the variety.)"""
+    from . import framing
+
+    mode, cx, *_ = framing.classify_shot(source, start, end)
+    return cx if mode == framing.FACE else 0.5
+
+
+# ---- output ---------------------------------------------------------------------------------------------------------
+
+def render_moment(pick: dict, source: str, src_w: int, src_h: int, pieces: list[dict], cams: dict[str, dict],
+                  out: Path, work: Path, board: dict | None = None) -> Path:
+    """The vertical preview of one moment: each piece cropped or color converted to 1080x1920, cuts on exact frames,
+    the main recording's sound throughout (or the board with the room under it, lifted on audience shots)."""
+    from . import framing
+
+    work.mkdir(parents=True, exist_ok=True)
+    counts = recap.frame_counts([(p["t0"], p["t1"]) for p in pieces], 0.0)
+    cx = pick.get("main_cx", 0.5)
+    parts = []
+    for i, (p, n) in enumerate(zip(pieces, counts)):
+        seg = work / f"{i:03d}.mp4"
+        if p["angle"] == "main":
+            cw = min(src_w, round(src_h * 9 / 16) // 2 * 2)
+            x = int(min(max(cx * src_w - cw / 2, 0), src_w - cw))
+            vf = f"crop={cw}:{src_h}:{x}:0,scale={framing.OUT_W}:{framing.OUT_H}:flags=lanczos,setsar=1"
+            src, t = source, pick["start"] + p["t0"]
+        else:
+            c = cams[p["angle"]]
+            vf = (f"lut3d='{c['cube']}'," if c.get("cube") else "") + \
+                 f"scale={framing.OUT_W}:{framing.OUT_H}:force_original_aspect_ratio=increase," \
+                 f"crop={framing.OUT_W}:{framing.OUT_H},setsar=1"
+            src, t = c["path"], p["cam_in"]
+        vf += f",fps={recap.FPS:.6f},tpad=stop_mode=clone:stop_duration=5"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{max(t, 0):.3f}", "-i", src, "-vf", vf,
+                        "-frames:v", str(n), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                        "-pix_fmt", "yuv420p", "-r", f"{recap.FPS:.6f}", str(seg)], check=True, stdin=subprocess.DEVNULL)
+        parts.append(seg)
+    lst = work / "pieces.txt"
+    lst.write_text("".join(f"file '{p.resolve()}'\n" for p in parts))
+    total = sum(counts) / recap.FPS
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+           "-ss", f"{pick['start']:.3f}", "-i", source]
+    if board:
+        crowd = [p for p in pieces if p.get("kind") == "crowd"]
+        lift = "+".join(f"between(t,{p['t0']:.3f},{p['t1']:.3f})" for p in crowd) or "0"
+        cmd += ["-ss", f"{pick['start'] + board['shift']:.3f}", "-i", board["path"], "-filter_complex",
+                f"[1:a]volume='if({lift},{ROOM_LAUGH},{ROOM_UNDER})':eval=frame[room];"
+                f"[2:a][room]amix=inputs=2:duration=first:normalize=0[a]", "-map", "0:v", "-map", "[a]"]
+    else:
+        cmd += ["-map", "0:v", "-map", "1:a"]
+    cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
+    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+    return out
+
+
+RESOLVE_SCRIPT = r'''# roughcut multicam: build each moment as a timeline: roughcut's cut on V1, every angle stacked below.
+# Workspace > Console > Py3, then:  exec(open("__PATH__").read())
+import json
+
+PLAN = json.loads(r"""__PLAN__""")
+
+
+def get_resolve():
+    for getter in (lambda: resolve, lambda: app.GetResolve()):
+        try:
+            return getter()
+        except NameError:
+            pass
+    import DaVinciResolveScript as bmd
+    return bmd.scriptapp("Resolve")
+
+
+pm = get_resolve().GetProjectManager()
+project = pm.GetCurrentProject() or pm.CreateProject("roughcut multicam")
+pool = project.GetMediaPool()
+root = pool.GetRootFolder()
+bin_ = next((f for f in root.GetSubFolderList() if f.GetName() == "roughcut multicam"), None) \
+    or pool.AddSubFolder(root, "roughcut multicam")
+known = {}
+folders = [root]
+while folders:
+    fo = folders.pop()
+    folders += fo.GetSubFolderList()
+    for c in fo.GetClipList():
+        known[c.GetClipProperty("File Path")] = c
+wanted = sorted({PLAN["source"]} | {c["path"] for m in PLAN["moments"] for c in m["angles"]}
+                | ({PLAN["board"]} if PLAN.get("board") else set()))
+missing = [p for p in wanted if p not in known]
+if missing:
+    pool.SetCurrentFolder(bin_)
+    for item in pool.ImportMedia(missing) or []:
+        known[item.GetClipProperty("File Path")] = item
+lost = [p for p in wanted if p not in known]
+if lost:
+    raise SystemExit("roughcut: couldn't import " + ", ".join(lost) + ". Is the drive connected?")
+
+
+def place(timeline, path, src_in, frames, rec, track, media_type=1):
+    info = {"mediaPoolItem": known[path], "startFrame": src_in, "endFrame": src_in + frames - 1, "recordFrame": rec,
+            "trackIndex": track, "mediaType": media_type}
+    got = pool.AppendToTimeline([info])
+    return got[0] if got else None
+
+
+for m in PLAN["moments"]:
+    timeline = pool.CreateEmptyTimeline(m["name"])
+    if timeline is None:
+        print("roughcut: couldn't create", m["name"], "(a timeline with that name may exist)")
+        continue
+    project.SetCurrentTimeline(timeline)
+    timeline.SetSetting("useCustomSettings", "1")
+    timeline.SetSetting("timelineResolutionWidth", "1080")
+    timeline.SetSetting("timelineResolutionHeight", "1920")
+    need = 2 + len(m["angles"])
+    while timeline.GetTrackCount("video") < need:
+        timeline.AddTrack("video")
+    start = timeline.GetStartFrame()
+    misses, luts = 0, 0
+    # V1: roughcut's cut
+    for p in m["pieces"]:
+        item = place(timeline, p["path"], p["src_in"], p["frames"], start + p["rec"], 1)
+        if not item:
+            misses += 1
+            continue
+        if p["angle"] == "main":
+            item.SetProperty("ZoomX", m["zoom"])
+            item.SetProperty("ZoomY", m["zoom"])
+            item.SetProperty("Pan", m["pan"])
+        elif p.get("lut") and PLAN.get("lut"):
+            try:
+                luts += bool(item.SetLUT(1, PLAN["lut"]))
+            except Exception:
+                pass
+    # V2: the main angle, whole; V3 and up: each b-cam angle where it covers the moment
+    main = place(timeline, PLAN["source"], m["main_in"], m["frames"], start, 2)
+    if main:
+        main.SetProperty("ZoomX", m["zoom"])
+        main.SetProperty("ZoomY", m["zoom"])
+        main.SetProperty("Pan", m["pan"])
+    for k, a in enumerate(m["angles"], 3):
+        item = place(timeline, a["path"], a["src_in"], a["frames"], start + a["rec"], k)
+        if item and a.get("lut") and PLAN.get("lut"):
+            try:
+                item.SetLUT(1, PLAN["lut"])
+            except Exception:
+                pass
+    for k in range(2, need + 1):
+        try:
+            timeline.SetTrackEnable("video", k, False)     # stacked for re-cutting, hidden from the output
+        except Exception:
+            pass
+    # A1: the sound
+    if PLAN.get("board"):
+        place(timeline, PLAN["board"], m["board_in"], m["board_frames"], start, 1, 2)
+        while timeline.GetTrackCount("audio") < 2:
+            timeline.AddTrack("audio", "stereo")
+        place(timeline, PLAN["source"], m["main_in"], m["frames"], start, 2, 2)
+    else:
+        place(timeline, PLAN["source"], m["main_in"], m["frames"], start, 1, 2)
+    for mk in m["markers"]:
+        timeline.AddMarker(mk["frame"], mk["color"], mk["name"], mk["note"], 1)
+    print(f"roughcut: built '{m['name']}': {len(m['pieces']) - misses} pieces"
+          + (f" ({misses} FAILED to place)" if misses else "") + f", {len(m['angles'])} b-cam angle(s) stacked")
+print("roughcut: V1 is the cut; V2 the main angle and V3 up the b-cam angles (switched off). Markers: Yellow = laughs")
+'''
+
+
+def write_resolve_script(moments: list[dict], source: str, src_w: int, src_h: int, out: Path, cube: str | None,
+                         board: dict | None = None) -> Path:
+    """The Resolve script for one set's moments."""
+    from .resolve_export import transforms
+
+    src_fps = recap.video_fps(source)
+    lut = None
+    if cube and Path(cube).exists():
+        lut = str((Path(out) / "slog3_to_rec709.cube").resolve())
+        Path(lut).write_bytes(Path(cube).read_bytes())
+    plan_moments = []
+    for m in moments:
+        pick, pieces, cams = m["pick"], m["pieces"], m["cams"]
+        counts = recap.frame_counts([(p["t0"], p["t1"]) for p in pieces], 0.0)
+        total = sum(counts)
+        layer = transforms("face", pick.get("main_cx", 0.5), src_w, src_h)[0]
+        rec, plan_pieces = 0, []
+        for p, n in zip(pieces, counts):
+            if p["angle"] == "main":
+                plan_pieces.append({"angle": "main", "path": str(Path(source).resolve()),
+                                    "src_in": int(round((pick["start"] + p["t0"]) * src_fps)), "frames": n, "rec": rec})
+            else:
+                c = cams[p["angle"]]
+                f = recap.video_fps(c["path"])
+                plan_pieces.append({"angle": p["angle"], "path": str(Path(c["path"]).resolve()),
+                                    "src_in": int(round(p["cam_in"] * f)), "frames": max(1, int(round(n * f / recap.FPS))),
+                                    "rec": rec, "lut": bool(c.get("cube"))})
+            rec += n
+        angles = []
+        for c in cams.values():
+            f = recap.video_fps(c["path"])
+            a = int(round(c["from_t"] * recap.FPS))
+            angles.append({"name": c["name"], "path": str(Path(c["path"]).resolve()), "rec": a,
+                           "src_in": int(round((c["from_t"] + c["shift"]) * f)),
+                           "frames": max(1, int(round((c["to_t"] - c["from_t"]) * f))), "lut": bool(c.get("cube"))})
+        markers = [{"frame": int(round(lg["start"] * recap.FPS)), "color": "Yellow", "name": f"laugh ({lg.get('size', '')})",
+                    "note": ""} for lg in m["laughs"] if 0 <= lg["start"] < total / recap.FPS]
+        entry = {"name": m["name"], "pieces": plan_pieces, "angles": angles, "frames": int(round(total * src_fps / recap.FPS)),
+                 "main_in": int(round(pick["start"] * src_fps)), "zoom": layer["zoom"], "pan": layer["pan"],
+                 "markers": markers}
+        if board:
+            bf = recap.video_fps(board["path"]) if Path(board["path"]).suffix.lower() in stills.VIDEO_EXTS else recap.FPS
+            entry["board_in"] = int(round((pick["start"] + board["shift"]) * bf))
+            entry["board_frames"] = int(round(total * bf / recap.FPS))
+        plan_moments.append(entry)
+    plan = {"source": str(Path(source).resolve()), "moments": plan_moments, "lut": lut,
+            "board": str(Path(board["path"]).resolve()) if board else None}
+    path = Path(out) / "resolve_multicam_timelines.py"
+    path.write_text(RESOLVE_SCRIPT.replace("__PLAN__", json.dumps(plan)).replace("__PATH__", str(path.resolve())))
+    return path
+
+
+# ---- the run --------------------------------------------------------------------------------------------------------
+
+def find_pick_folders(inputs) -> list[Path]:
+    found = []
+    for p in map(Path, inputs):
+        if (p / "clips.json").exists():
+            found.append(p)
+        elif p.is_dir():
+            found += sorted(q.parent for q in p.glob("*/clips.json"))
+    return found
+
+
+def pauses_in(folder: Path, start: float, end: float) -> list[float]:
+    """Ends of transcript lines inside a moment (natural places to change angle), relative to its start."""
+    try:
+        segs = json.loads((folder / "transcript.json").read_text())["segments"]
+    except (OSError, ValueError, KeyError):
+        return []
+    return [round(s["end"] - start, 3) for s in segs if start + 0.5 < s["end"] < end - 0.5]
+
+
+def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = True, log: str = "auto",
+        exposure: float = 1.0, max_minutes: float = 5.0, render_video: bool = True, model: str | None = None) -> dict:
+    from concurrent.futures import ThreadPoolExecutor
+
+    out = Path(out)
+    work = out / "_work"
+    work.mkdir(parents=True, exist_ok=True)
+    folders = find_pick_folders(inputs)
+    if not folders:
+        raise SystemExit("No picks found: point at a roughcut output folder with a clips.json, or a folder of them.")
+    sets = {}
+    for f in folders:
+        info = json.loads((f / "clips.json").read_text())
+        src = info["source"]
+        if not Path(src).exists():
+            print(f"  skipping {f.name}: its source {src} isn't reachable")
+            continue
+        sets[f.name] = {"folder": f, "source": src, "picks": info["clips"]}
+    cams = [v for v in stills.find_videos([bcam], max_minutes)]
+    print(f"Syncing {len(cams)} b-cam clip(s) to {len(sets)} recording(s) by sound")
+    synced = sync({k: v["source"] for k, v in sets.items()}, cams, work)
+    print(f"  {len(synced)} clip(s) found their place; {len(cams) - len(synced)} were shot outside these recordings")
+    board_info = None
+    if board:
+        board_info = {"path": board, "shifts": board_shifts(board, {k: v["source"] for k, v in sets.items()})}
+        print(f"  board audio synced to {len(board_info['shifts'])} of {len(sets)} recording(s)")
+
+    # look at the b-cam clips that cover a moment: scan them, and have Claude label them
+    needed = {}
+    for k, s in sets.items():
+        for pick in s["picks"]:
+            for c in covering(pick["start"], pick["end"], k, synced):
+                needed[c["name"]] = synced[c["name"]]
+    cube_path = None
+    if log != "none":
+        from .series.lut import write_cube
+        cube_path = str(write_cube(work / f"slog3_{exposure:g}.cube", exposure=exposure))
+
+    def look(item):
+        name, s = item
+        v = s["path"]
+        cube = cube_path if log == "slog3" else None if log == "none" else \
+            (cube_path if stills.is_log([stills.grab(v, s["duration"] * q, 480) for q in (0.2, 0.5, 0.8)]) else None)
+        return name, {"name": name, "video": v, "path": v, "cube": cube, "duration": s["duration"],
+                      "rows": stills.cached_scan(v, cube, 0.5, work / "scan", exposure), "windows": {}}
+
+    print(f"Scoring the {len(needed)} b-cam clip(s) that cover a moment")
+    with ThreadPoolExecutor(max(2, min(6, (os.cpu_count() or 4) // 2))) as ex:
+        looked = dict(ex.map(look, needed.items()))
+    labeled = list(looked.values())
+    if use_llm and labeled:
+        frames = []
+        for c in labeled:
+            top = max(c["rows"], key=lambda r: r["score"]) if c["rows"] else {"t": c["duration"] / 2}
+            c["seen_t"], c["box"] = top["t"], top.get("box")
+            frames.append(stills.grab(c["video"], top["t"], 960, c["cube"]))
+        keep = [i for i, f in enumerate(frames) if f is not None]
+        labeled, frames = [labeled[i] for i in keep], [frames[i] for i in keep]
+        pages = [stills.contact_sheet(frames[i:i + stills.SHEET_TILES],
+                                      range(i + 1, i + 1 + len(frames[i:i + stills.SHEET_TILES])),
+                                      [c.get("box") for c in labeled[i:i + stills.SHEET_TILES]])
+                 for i in range(0, len(labeled), stills.SHEET_TILES)]
+        try:
+            recap.apply_tags(labeled, recap.tag_with_llm(pages, len(labeled), model))
+            print("  Claude: " + ", ".join(f"{sum(c.get('kind') == k for c in labeled)} {k}"
+                                          for k in ("stage", "crowd", "room", "other")))
+        except Exception as e:
+            print(f"  Claude's labels unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__}); "
+                  "b-cam clips are treated as stage angles, no audience shots")
+            for c in labeled:
+                c.setdefault("kind", "stage")
+    else:
+        for c in labeled:
+            c.setdefault("kind", "stage")
+
+    from .media import probe
+    summary = {"sets": {}}
+    for k, s in sets.items():
+        media = probe(s["source"])
+        set_out = out / k
+        set_out.mkdir(parents=True, exist_ok=True)
+        moments = []
+        for n, pick in enumerate(s["picks"], 1):
+            dur = pick["end"] - pick["start"]
+            cams = {}
+            for c in covering(pick["start"], pick["end"], k, synced):
+                if c["name"] in looked and looked[c["name"]].get("kind") != "other":
+                    cams[c["name"]] = dict(looked[c["name"]], **{x: c[x] for x in ("from_t", "to_t", "shift")})
+            laughs = [dict(lg, start=round(lg["start"] - pick["start"], 3), end=round(lg["end"] - pick["start"], 3))
+                      for lg in pick.get("laughs", []) if pick["start"] <= lg["start"] < pick["end"]]
+            pieces = plan_cut(dur, laughs, pauses_in(s["folder"], pick["start"], pick["end"]), list(cams.values()))
+            cx = main_framing(s["source"], pick["start"], pick["end"])
+            pick = dict(pick, main_cx=cx)
+            name = f"{n:02d} {pick.get('title') or k}"[:60]
+            moments.append({"name": name, "pick": pick, "pieces": pieces, "cams": cams, "laughs": laughs})
+            cutaways = sum(p["angle"] != "main" for p in pieces)
+            crowds = sum(p.get("kind") == "crowd" for p in pieces)
+            print(f"  {k} #{n}: {dur:.0f}s, {len(cams)} b-cam angle(s), {cutaways} cutaway(s) ({crowds} to the audience)")
+            if render_video:
+                b = {"path": board, "shift": board_info["shifts"][k]} if board_info and k in board_info["shifts"] else None
+                render_moment(pick, s["source"], media.width, media.height, pieces, cams,
+                              set_out / f"{n:02d}_multicam.mp4", work / k / f"{n:02d}", b)
+        script = write_resolve_script(moments, s["source"], media.width, media.height, set_out, cube_path,
+                                      {"path": board, "shift": board_info["shifts"][k]}
+                                      if board_info and k in board_info["shifts"] else None)
+        (set_out / "multicam.json").write_text(json.dumps(
+            [{k2: v for k2, v in m.items() if k2 != "cams"} | {"angles": sorted(m["cams"])} for m in moments],
+            indent=1, default=str))
+        summary["sets"][k] = {"moments": len(moments), "resolve": str(script)}
+        print(f"  Resolve: exec(open(\"{script.resolve()}\").read())")
+    (out / "multicam_summary.json").write_text(json.dumps(summary, indent=1))
+    return summary
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="roughcut multicam",
+                                 description="Cut picked moments between the main camera and synced b-cam angles.")
+    ap.add_argument("inputs", nargs="+", help="roughcut output folders with a clips.json (or a folder of them)")
+    ap.add_argument("--bcam", required=True, help="folder of b-cam clips (the performer from the audience, the crowd)")
+    ap.add_argument("--board", help="the board's audio (synced by sound): used as the dialogue, with the main "
+                    "camera's room sound under it, lifted on audience shots")
+    ap.add_argument("-o", "--out", help="output folder (default: <first input>_multicam)")
+    ap.add_argument("--log", choices=["auto", "slog3", "none"], default="auto", help="b-cam color, as in stills")
+    ap.add_argument("--exposure", type=float, default=1.0)
+    ap.add_argument("--no-llm", action="store_true", help="no Claude labels: b-cam clips are all stage angles")
+    ap.add_argument("--no-render", action="store_true", help="write the plans and Resolve script only")
+    a = ap.parse_args(argv)
+    first = Path(a.inputs[0])
+    out = Path(a.out) if a.out else first.parent / f"{first.name}_multicam"
+    run(a.inputs, a.bcam, out, a.board, not a.no_llm, a.log, a.exposure, render_video=not a.no_render)
+
+
+if __name__ == "__main__":
+    main()
