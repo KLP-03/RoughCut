@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -118,6 +119,39 @@ class CutTests(unittest.TestCase):
         pieces = multicam.plan_cut(20.0, [{"start": 8.0, "end": 10.5, "score": 5}], [], cams)
         self.assertFalse([p for p in pieces if p.get("kind") == "crowd"])
 
+    def test_borrows_a_reaction_when_none_is_synced(self):
+        pool = [{"name": "far", "kind": "crowd", "engaged": True, "duration": 10.0, "seen_t": 6.0, "master": "B",
+                 "rows": [{"t": t / 2, "score": 50.0} for t in range(20)]},
+                {"name": "near", "kind": "crowd", "engaged": True, "duration": 10.0, "seen_t": 4.0, "master": "A",
+                 "rows": [{"t": t / 2, "score": 50.0} for t in range(20)]},
+                {"name": "comic", "kind": "crowd", "engaged": True, "duration": 10.0, "seen_t": 4.0, "master": "A",
+                 "performer": "comic 2", "rows": [{"t": t / 2, "score": 60.0} for t in range(20)]},
+                {"name": "short", "kind": "crowd", "engaged": True, "duration": 1.0, "seen_t": 0.5, "master": "A",
+                 "rows": [{"t": 0.5, "score": 90.0}]}]
+        laughs = [{"start": 5.0, "end": 7.5, "score": 5}, {"start": 12.0, "end": 14.5, "score": 4}]
+        used = {}
+        pieces = multicam.plan_cut(20.0, laughs, [], [], pool, used, "A")
+        crowd = [p for p in pieces if p.get("kind") == "crowd"]
+        self.assertEqual(len(crowd), 2)
+        self.assertEqual(crowd[0]["angle"], "near")                # the same set's audience first
+        self.assertNotEqual(crowd[1]["angle"], crowd[0]["angle"])  # no one reacts twice in a moment
+        self.assertNotIn("short", [p["angle"] for p in crowd])
+        self.assertFalse(crowd[0]["synced"])
+        length = crowd[0]["t1"] - crowd[0]["t0"]
+        self.assertTrue(0 <= crowd[0]["cam_in"] <= 4.0 <= crowd[0]["cam_in"] + length)   # around what Claude saw
+        self.assertEqual(sum(used.values()), 2)
+        # a synced audience shot still wins over a borrowed one
+        synced = [{"name": "real", "kind": "crowd", "engaged": True, "from_t": 0.0, "to_t": 20.0, "shift": 1.0,
+                   "rows": [{"t": t / 2, "score": 10.0} for t in range(50)]}]
+        pieces = multicam.plan_cut(20.0, laughs[:1], [], synced, pool, {}, "A")
+        self.assertEqual([p["angle"] for p in pieces if p.get("kind") == "crowd"], ["real"])
+
+    def test_never_borrows_the_comic_on_stage(self):
+        pool = [{"name": "a", "performer": "Comic in grey sweatshirt"}, {"name": "b", "performer": ""},
+                {"name": "c", "performer": "host in red"}, {"name": "d", "person": "comic in grey  sweatshirt"}]
+        self.assertEqual([c["name"] for c in multicam.borrowable(pool, "comic in grey sweatshirt")], ["b", "c"])
+        self.assertEqual([c["name"] for c in multicam.borrowable(pool, "")], ["b", "d"])   # unknown: no performers
+
     def test_covering(self):
         synced = {"c1": {"master": "A", "offset": 30.0, "duration": 15.0, "path": "c1"},
                   "c2": {"master": "B", "offset": 30.0, "duration": 15.0, "path": "c2"},
@@ -166,6 +200,42 @@ class RunTests(unittest.TestCase):
             compile(script, "resolve", "exec")
             self.assertIn("C0001.mp4", script)
             self.assertIn("board.wav", script)
+
+    def test_borrowed_reaction_never_shows_the_comic_on_stage(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            y = show_sound(60, 11)
+            write_video(d / "set.mp4", y, "640x360", "testsrc2")
+            bcam = d / "bcam"
+            bcam.mkdir()
+            write_video(bcam / "C0001.mp4", room_copy(y, 10.0, 22.0, 12), "360x640", "smptebars")
+            write_video(bcam / "C0002.mp4", show_sound(8, 13), "360x640", "rgbtestsrc")
+            write_video(bcam / "C0003.mp4", show_sound(8, 14), "360x640", "testsrc")
+            picks = d / "set_roughcut"
+            picks.mkdir()
+            (picks / "clips.json").write_text(json.dumps({"source": str(d / "set.mp4"), "clips": [
+                {"start": 15.0, "end": 35.0, "title": "Test bit",
+                 "laughs": [{"start": 23.0, "end": 25.5, "score": 5}, {"start": 29.0, "end": 31.5, "score": 4}]}]}))
+            tags = [{"number": 1, "kind": "crowd", "person": "guest", "energy": 2, "engaged": False, "performer": ""},
+                    {"number": 2, "kind": "crowd", "person": "man", "energy": 5, "engaged": True,
+                     "performer": "Comic X"},
+                    {"number": 3, "kind": "crowd", "person": "woman", "energy": 3, "engaged": True, "performer": ""},
+                    {"number": 4, "kind": "stage", "person": "comic x", "energy": 4, "engaged": False,
+                     "performer": ""}]
+            seen = {}
+
+            def fake_tags(pages, k, model=None, style=None):
+                seen["k"] = k
+                return tags
+
+            out = d / "out"
+            with mock.patch.object(multicam.recap, "tag_with_llm", fake_tags):
+                multicam.run([str(picks)], str(bcam), out, use_llm=True, log="none", render_video=False)
+            self.assertEqual(seen["k"], 4)                         # 3 b-cam clips + the main angle of the set
+            plan = json.loads((out / "set_roughcut" / "multicam.json").read_text())
+            used = [p["angle"] for p in plan[0]["pieces"] if p["angle"] != "main"]
+            self.assertIn("C0003.mp4", used)
+            self.assertNotIn("C0002.mp4", used)                    # shows the comic who is on stage
 
 
 if __name__ == "__main__":

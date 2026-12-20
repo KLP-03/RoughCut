@@ -13,7 +13,11 @@ them (a whole batch). For each picked moment:
 3. The cut. It opens on the main angle; stays on the performer through the setup and the line; cuts to the
    audience during each laugh, in after the laugh has started and out before it dies (the reaction is the real one,
    synced to that joke); comes back to the performer; and on longer stretches cuts to a b-cam angle of the
-   performer at a pause between sentences, for variety.
+   performer at a pause between sentences, for variety. When no synced audience shot covers a laugh (b-cam clips
+   are usually short and spread through the night), a reaction is borrowed from another audience shot, as editors
+   do: picture only, the sound stays the real laugh. A borrowed shot never shows the comic who is on stage (Claude
+   is shown the main angle to recognise them); shots from the same set's audience come first, shots showing another
+   of the night's performers last, and no one reacts twice in one clip. --synced-only turns this off.
 4. Output. A vertical preview of every moment (main audio throughout, or the board with the room under it), and a
    Resolve script that builds each one as a timeline: roughcut's cut on V1, the main angle and every synced b-cam
    angle stacked below it (switched off) so you can re-cut by hand, the audio on A1, laugh markers.
@@ -45,6 +49,9 @@ CROWD_MIN, CROWD_MAX = 0.6, 2.4
 BCAM_AFTER = 6.0              # a b-cam angle of the performer once the main angle has run this long
 BCAM_MIN, BCAM_MAX = 1.5, 4.0
 MIN_SHOT = 0.8                # no main-angle sliver shorter than this between two cutaways
+CHEAT_SAME_SET = 3.0          # a borrowed reaction from the same set's audience is preferred over another set's
+CHEAT_PERFORMER = 10.0        # avoid borrowing a reaction shot that shows one of the night's performers
+REUSE = 2.0                   # per earlier use of the same b-cam clip, across all of a set's picks
 ROOM_UNDER = 0.35             # with a board feed: the main camera's room sound under it...
 ROOM_LAUGH = 0.85             # ...lifted during audience shots
 
@@ -175,16 +182,54 @@ def quality(cam: dict, a: float, b: float) -> float:
     return float(np.mean([r["score"] for r in rows])) if rows else 0.0
 
 
-def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: list[dict]) -> list[dict]:
+def cheat_window(c: dict, length: float) -> float | None:
+    """Where to take a borrowed reaction of `length` seconds from b-cam clip c: around the moment Claude saw the
+    faces react (or its best frame), inside the clip. None if the clip is too short."""
+    if c["duration"] < length + 0.2:
+        return None
+    at = c.get("seen_t", c["duration"] / 2)
+    return round(min(max(at - 0.4 * length, 0.1), c["duration"] - length - 0.1), 3)
+
+
+def cheat_quality(c: dict, cam_in: float, length: float, master: str | None) -> float:
+    rows = [r for r in c.get("rows", []) if cam_in - 0.25 <= r["t"] <= cam_in + length + 0.25]
+    q = float(np.mean([r["score"] for r in rows])) if rows else 0.0
+    if q <= 0:
+        return 0.0
+    return q + c.get("energy", 3) + (CHEAT_SAME_SET if master and c.get("master") == master else 0.0) \
+        - (CHEAT_PERFORMER if c.get("performer") else 0.0)
+
+
+def label_key(label) -> str:
+    return " ".join(str(label or "").lower().split())
+
+
+def borrowable(pool: list[dict], comic: str | None) -> list[dict]:
+    """The audience shots that may be borrowed during a set. Never one showing the comic who is on stage in that
+    set (they can't be in the audience and on stage at once). If Claude couldn't tell who that comic is, no shot that
+    shows any of the night's performers is borrowed, to be safe."""
+    comic = label_key(comic)
+    if comic:
+        return [c for c in pool if comic not in (label_key(c.get("performer")), label_key(c.get("person")))]
+    return [c for c in pool if not c.get("performer")]
+
+
+def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: list[dict],
+             pool: list[dict] | None = None, used: dict | None = None, master: str | None = None) -> list[dict]:
     """The edit of one moment, as back-to-back pieces {t0, t1, angle} in moment time, angle "main" or a b-cam clip
-    name. Times of laughs and pauses are relative to the moment's start."""
+    name. Times of laughs and pauses are relative to the moment's start. cams are the b-cam clips synced over this
+    moment. pool holds audience shots from anywhere: when no synced audience shot covers a laugh, a reaction is
+    borrowed from the pool (picture only; the sound stays the real laugh), as editors do. used counts each clip's
+    uses so far, shared across a set's picks."""
     crowd = [c for c in cams if c.get("kind") == "crowd" and c.get("engaged", True)]
     stage = [c for c in cams if c.get("kind", "stage") == "stage"]
-    cuts = []                                           # (t0, t1, cam)
-    used = {}
+    pool = [c for c in (pool or []) if c.get("kind") == "crowd" and c.get("engaged", True)]
+    cuts = []                                           # (t0, t1, cam, cam_in or None when synced)
+    used = {} if used is None else used
+    here = set()                                        # clips already in this moment: no one reacts twice
 
     def free(a, b):
-        return all(b <= x0 or a >= x1 for x0, x1, _ in cuts)
+        return all(b <= x0 or a >= x1 for x0, x1, *_ in cuts)
 
     # audience shots on the laughs: the real reaction, in late and out early
     for lg in sorted(laughs, key=lambda l: -l.get("score", 0)):
@@ -194,15 +239,29 @@ def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: lis
             continue
         options = [c for c in crowd if c["from_t"] <= a and c["to_t"] >= b and quality(c, a, b) > 0]
         if options:
-            c = max(options, key=lambda c: quality(c, a, b) - 2.0 * used.get(c["name"], 0))
-            cuts.append((round(a, 3), round(b, 3), c))
-            used[c["name"]] = used.get(c["name"], 0) + 1
+            c = max(options, key=lambda c: quality(c, a, b) - REUSE * used.get(c["name"], 0))
+            cuts.append((round(a, 3), round(b, 3), c, None))
+        else:
+            best, best_q = None, 0.0
+            for c in pool:
+                cam_in = cheat_window(c, b - a)
+                if c["name"] in here or cam_in is None:
+                    continue
+                q = cheat_quality(c, cam_in, b - a, master) - REUSE * used.get(c["name"], 0)
+                if q > best_q:
+                    best, best_q = (c, cam_in), q
+            if not best:
+                continue
+            c = best[0]
+            cuts.append((round(a, 3), round(b, 3), c, best[1]))
+        used[c["name"]] = used.get(c["name"], 0) + 1
+        here.add(c["name"])
 
     # b-cam angles of the performer on longer stretches, from one pause between sentences to another
     for p in sorted(pauses):
         if p < OPEN_MAIN:
             continue
-        main_from = max([x1 for x0, x1, _ in cuts if x1 <= p] or [0.0])   # the main angle has run since here
+        main_from = max([x1 for x0, x1, *_ in cuts if x1 <= p] or [0.0])   # the main angle has run since here
         if p - main_from < BCAM_AFTER:
             continue
         for q in sorted((q for q in pauses if BCAM_MIN <= q - p <= BCAM_MAX), key=lambda q: abs((q - p) - 2.5)):
@@ -210,17 +269,18 @@ def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: lis
                 continue
             options = [c for c in stage if c["from_t"] <= p and c["to_t"] >= q and quality(c, p, q) > 0]
             if options:
-                c = max(options, key=lambda c: quality(c, p, q) - 2.0 * used.get(c["name"], 0))
-                cuts.append((round(p, 3), round(q, 3), c))
+                c = max(options, key=lambda c: quality(c, p, q) - REUSE * used.get(c["name"], 0))
+                cuts.append((round(p, 3), round(q, 3), c, None))
                 used[c["name"]] = used.get(c["name"], 0) + 1
+                here.add(c["name"])
                 break
 
     pieces, t = [], 0.0
-    for a, b, c in sorted(cuts, key=lambda x: x[0]):
+    for a, b, c, cam_in in sorted(cuts, key=lambda x: x[0]):
         if a - t > 1e-3:
             pieces.append({"t0": round(t, 3), "t1": a, "angle": "main"})
         pieces.append({"t0": a, "t1": b, "angle": c["name"], "kind": c.get("kind", "stage"),
-                       "cam_in": round(a + c["shift"], 3)})
+                       "cam_in": round(a + c["shift"], 3) if cam_in is None else cam_in, "synced": cam_in is None})
         t = b
     if duration - t > 1e-3:
         pieces.append({"t0": round(t, 3), "t1": round(duration, 3), "angle": "main"})
@@ -409,6 +469,7 @@ def write_resolve_script(moments: list[dict], source: str, src_w: int, src_h: in
     plan_moments = []
     for m in moments:
         pick, pieces, cams = m["pick"], m["pieces"], m["cams"]
+        lookup = m.get("lookup", cams)
         counts = recap.frame_counts([(p["t0"], p["t1"]) for p in pieces], 0.0)
         total = sum(counts)
         layer = transforms("face", pick.get("main_cx", 0.5), src_w, src_h)[0]
@@ -418,7 +479,7 @@ def write_resolve_script(moments: list[dict], source: str, src_w: int, src_h: in
                 plan_pieces.append({"angle": "main", "path": str(Path(source).resolve()),
                                     "src_in": int(round((pick["start"] + p["t0"]) * src_fps)), "frames": n, "rec": rec})
             else:
-                c = cams[p["angle"]]
+                c = lookup[p["angle"]]
                 f = recap.video_fps(c["path"])
                 plan_pieces.append({"angle": p["angle"], "path": str(Path(c["path"]).resolve()),
                                     "src_in": int(round(p["cam_in"] * f)), "frames": max(1, int(round(n * f / recap.FPS))),
@@ -470,7 +531,8 @@ def pauses_in(folder: Path, start: float, end: float) -> list[float]:
 
 
 def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = True, log: str = "auto",
-        exposure: float = 1.0, max_minutes: float = 5.0, render_video: bool = True, model: str | None = None) -> dict:
+        exposure: float = 1.0, max_minutes: float = 5.0, render_video: bool = True, model: str | None = None,
+        borrow: bool = True) -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
     out = Path(out)
@@ -496,12 +558,22 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
         board_info = {"path": board, "shifts": board_shifts(board, {k: v["source"] for k, v in sets.items()})}
         print(f"  board audio synced to {len(board_info['shifts'])} of {len(sets)} recording(s)")
 
-    # look at the b-cam clips that cover a moment: scan them, and have Claude label them
+    # look at the b-cam clips: scan them, and have Claude label them. All of them when reactions may be borrowed
+    # (an audience shot from anywhere in the night), else only those synced over a pick.
+    from .media import probe
     needed = {}
     for k, s in sets.items():
         for pick in s["picks"]:
             for c in covering(pick["start"], pick["end"], k, synced):
                 needed[c["name"]] = synced[c["name"]]
+    if borrow:
+        for v in cams:
+            n = Path(v).name
+            if n not in needed:
+                try:
+                    needed[n] = synced.get(n) or {"path": str(v), "duration": probe(str(v)).duration}
+                except Exception:
+                    pass
     cube_path = None
     if log != "none":
         from .series.lut import write_cube
@@ -515,26 +587,52 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
         return name, {"name": name, "video": v, "path": v, "cube": cube, "duration": s["duration"],
                       "rows": stills.cached_scan(v, cube, 0.5, work / "scan", exposure), "windows": {}}
 
-    print(f"Scoring the {len(needed)} b-cam clip(s) that cover a moment")
+    print(f"Scoring {len(needed)} b-cam clip(s)" + ("" if borrow else " that cover a moment"))
     with ThreadPoolExecutor(max(2, min(6, (os.cpu_count() or 4) // 2))) as ex:
         looked = dict(ex.map(look, needed.items()))
     labeled = list(looked.values())
+    framing_at = {}                                     # (set, pick start) -> where the comic is in the main angle
+
+    def comic_x(k, pick):
+        key = (k, pick["start"])
+        if key not in framing_at:
+            framing_at[key] = main_framing(sets[k]["source"], pick["start"], pick["end"])
+        return framing_at[key]
+
+    comics = {}                                         # set -> Claude's label for the comic on stage in it
     if use_llm and labeled:
         frames = []
         for c in labeled:
             top = max(c["rows"], key=lambda r: r["score"]) if c["rows"] else {"t": c["duration"] / 2}
             c["seen_t"], c["box"] = top["t"], top.get("box")
             frames.append(stills.grab(c["video"], top["t"], 960, c["cube"]))
+        # one stage tile per set: the comic on the main angle, so Claude can spot them in an audience shot
+        refs = []
+        for k, s in sets.items():
+            if borrow and s["picks"]:
+                pick = s["picks"][0]
+                f = stills.grab(s["source"], (pick["start"] + pick["end"]) / 2, 1920)
+                if f is not None:
+                    h, w = f.shape[:2]
+                    cw = min(w, h * 9 // 16)
+                    x = int(min(max(comic_x(k, pick) * w - cw / 2, 0), w - cw))
+                    refs.append(({"name": f"main angle of {k}", "set": k}, f[:, x:x + cw]))
         keep = [i for i, f in enumerate(frames) if f is not None]
-        labeled, frames = [labeled[i] for i in keep], [frames[i] for i in keep]
+        labeled = [labeled[i] for i in keep] + [r for r, _ in refs]
+        frames = [frames[i] for i in keep] + [f for _, f in refs]
         pages = [stills.contact_sheet(frames[i:i + stills.SHEET_TILES],
                                       range(i + 1, i + 1 + len(frames[i:i + stills.SHEET_TILES])),
                                       [c.get("box") for c in labeled[i:i + stills.SHEET_TILES]])
                  for i in range(0, len(labeled), stills.SHEET_TILES)]
         try:
             recap.apply_tags(labeled, recap.tag_with_llm(pages, len(labeled), model))
+            for r, _ in refs:
+                if r.get("kind") == "stage" and r.get("person"):
+                    comics[r["set"]] = r["person"]
+            labeled = [c for c in labeled if "set" not in c]
             print("  Claude: " + ", ".join(f"{sum(c.get('kind') == k for c in labeled)} {k}"
-                                          for k in ("stage", "crowd", "room", "other")))
+                                          for k in ("stage", "crowd", "room", "other"))
+                  + (f"; recognised the comic on stage in {len(comics)} of {len(refs)} set(s)" if refs else ""))
         except Exception as e:
             print(f"  Claude's labels unavailable ({str(e).splitlines()[0] if str(e) else type(e).__name__}); "
                   "b-cam clips are treated as stage angles, no audience shots")
@@ -544,13 +642,23 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
         for c in labeled:
             c.setdefault("kind", "stage")
 
-    from .media import probe
+    for name, c in looked.items():
+        c["master"] = synced.get(name, {}).get("master")
+    pool = [c for c in looked.values() if c.get("kind") == "crowd" and c.get("engaged", True)] if borrow else []
+    if borrow:
+        print(f"  {len(pool)} audience shot(s) with visible reactions can be borrowed for laughs no synced shot covers")
     summary = {"sets": {}}
     for k, s in sets.items():
         media = probe(s["source"])
         set_out = out / k
         set_out.mkdir(parents=True, exist_ok=True)
         moments = []
+        used = {}
+        set_pool = borrowable(pool, comics.get(k))
+        if borrow and len(set_pool) < len(pool):
+            print(f"  {k}: {len(pool) - len(set_pool)} audience shot(s) not borrowed: "
+                  + (f"they show {comics[k]}, the comic on stage" if comics.get(k) else
+                     "they show a performer, and Claude couldn't tell which comic is on stage"))
         for n, pick in enumerate(s["picks"], 1):
             dur = pick["end"] - pick["start"]
             cams = {}
@@ -559,24 +667,34 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
                     cams[c["name"]] = dict(looked[c["name"]], **{x: c[x] for x in ("from_t", "to_t", "shift")})
             laughs = [dict(lg, start=round(lg["start"] - pick["start"], 3), end=round(lg["end"] - pick["start"], 3))
                       for lg in pick.get("laughs", []) if pick["start"] <= lg["start"] < pick["end"]]
-            pieces = plan_cut(dur, laughs, pauses_in(s["folder"], pick["start"], pick["end"]), list(cams.values()))
-            cx = main_framing(s["source"], pick["start"], pick["end"])
+            pieces = plan_cut(dur, laughs, pauses_in(s["folder"], pick["start"], pick["end"]), list(cams.values()),
+                              set_pool, used, k)
+            lookup = dict({c["name"]: c for c in set_pool}, **cams)
+            cx = comic_x(k, pick)
             pick = dict(pick, main_cx=cx)
             name = f"{n:02d} {pick.get('title') or k}"[:60]
-            moments.append({"name": name, "pick": pick, "pieces": pieces, "cams": cams, "laughs": laughs})
+            moments.append({"name": name, "pick": pick, "pieces": pieces, "cams": cams, "lookup": lookup,
+                            "laughs": laughs})
             cutaways = sum(p["angle"] != "main" for p in pieces)
             crowds = sum(p.get("kind") == "crowd" for p in pieces)
-            print(f"  {k} #{n}: {dur:.0f}s, {len(cams)} b-cam angle(s), {cutaways} cutaway(s) ({crowds} to the audience)")
+            borrowed = sum(p.get("synced") is False for p in pieces)
+            print(f"  {k} #{n}: {dur:.0f}s, {len(cams)} synced b-cam angle(s), {cutaways} cutaway(s) "
+                  f"({crowds} to the audience, {borrowed} borrowed)")
             if render_video:
                 b = {"path": board, "shift": board_info["shifts"][k]} if board_info and k in board_info["shifts"] else None
-                render_moment(pick, s["source"], media.width, media.height, pieces, cams,
+                render_moment(pick, s["source"], media.width, media.height, pieces, lookup,
                               set_out / f"{n:02d}_multicam.mp4", work / k / f"{n:02d}", b)
         script = write_resolve_script(moments, s["source"], media.width, media.height, set_out, cube_path,
                                       {"path": board, "shift": board_info["shifts"][k]}
                                       if board_info and k in board_info["shifts"] else None)
+        def labels(m):
+            names = set(m["cams"]) | {p["angle"] for p in m["pieces"] if p["angle"] != "main"}
+            return {n: {x: m["lookup"][n].get(x) for x in ("kind", "engaged", "performer", "energy", "note")}
+                    for n in sorted(names)}
+
         (set_out / "multicam.json").write_text(json.dumps(
-            [{k2: v for k2, v in m.items() if k2 != "cams"} | {"angles": sorted(m["cams"])} for m in moments],
-            indent=1, default=str))
+            [{k2: v for k2, v in m.items() if k2 not in ("cams", "lookup")}
+             | {"angles": sorted(m["cams"]), "labels": labels(m)} for m in moments], indent=1, default=str))
         summary["sets"][k] = {"moments": len(moments), "resolve": str(script)}
         print(f"  Resolve: exec(open(\"{script.resolve()}\").read())")
     (out / "multicam_summary.json").write_text(json.dumps(summary, indent=1))
@@ -595,10 +713,13 @@ def main(argv=None):
     ap.add_argument("--exposure", type=float, default=1.0)
     ap.add_argument("--no-llm", action="store_true", help="no Claude labels: b-cam clips are all stage angles")
     ap.add_argument("--no-render", action="store_true", help="write the plans and Resolve script only")
+    ap.add_argument("--synced-only", action="store_true", help="only cut to audience shots synced to that laugh; "
+                    "don't borrow reactions from elsewhere in the night")
     a = ap.parse_args(argv)
     first = Path(a.inputs[0])
     out = Path(a.out) if a.out else first.parent / f"{first.name}_multicam"
-    run(a.inputs, a.bcam, out, a.board, not a.no_llm, a.log, a.exposure, render_video=not a.no_render)
+    run(a.inputs, a.bcam, out, a.board, not a.no_llm, a.log, a.exposure, render_video=not a.no_render,
+        borrow=not a.synced_only)
 
 
 if __name__ == "__main__":
