@@ -21,7 +21,11 @@ them (a whole batch). For each picked moment:
    laugh: a big laugh gets someone laughing hard, a small one a grin (Claude's read of the shot, plus the laughter
    the b-cam itself heard). The same audience member isn't used in two picks in a row, and is used sparingly
    overall. --synced-only turns borrowing off.
-4. Output. A vertical preview of every moment (main audio throughout, or the board with the room under it), and a
+4. Framing. Everything is vertical. The main angle is wide, so the comic can roam the stage: roughcut finds them
+   four times a second and frames them like an operator, holding still while they stay near the middle and gliding
+   to recentre when they walk. In Resolve each main-angle shot stays one clip, framed where the comic mostly is,
+   with a purple marker on shots where they walk, ready for Smart Reframe: no reframe cuts.
+5. Output. A vertical preview of every moment (main audio throughout, or the board with the room under it), and a
    Resolve script that builds each one as a timeline: roughcut's cut on V1, the main angle and every synced b-cam
    angle stacked below it (switched off) so you can re-cut by hand, the audio on A1, laugh markers.
 
@@ -42,7 +46,7 @@ SYNC_HOP = 80                 # samples per feature frame: 100 frames a second
 SYNC_Z = 8.0                  # a match this far above all other positions is clear...
 SYNC_RATIO = 1.45             # ...as is one this much stronger than the next best spot
 RESCUE_Z = 5.0                # a weaker match that fits exactly between its neighbours (see place_clips)
-SYNC_VERSION = 2
+SYNC_VERSION = 3
 MIN_OVERLAP = 1.0             # a b-cam clip must cover at least this much of a moment to be useful
 
 OPEN_MAIN = 1.5               # the first seconds stay on the main angle (it sets up who and where)
@@ -98,15 +102,31 @@ def confident(z: float, ratio: float) -> bool:
     return z >= SYNC_Z or ratio >= SYNC_RATIO
 
 
-def place_clips(names: list[str], scores: dict[str, dict[str, tuple]], durations: dict[str, float]) -> dict[str, dict]:
+def match(master: np.ndarray, clip: np.ndarray) -> tuple[float, float, float]:
+    """Where clip starts in master's time (seconds; negative when the clip started rolling first), and how clearly.
+    Works both ways: a short b-cam clip inside a set, or a long b-cam roll with the whole set inside it."""
+    if 0 < len(clip) <= len(master):
+        return best_offset(master, clip)
+    off, z, ratio = best_offset(clip, master)
+    return -off, z, ratio
+
+
+def place_clips(names: list[str], scores: dict[str, dict[str, tuple]], durations: dict[str, float],
+                master_len: dict[str, float] | None = None) -> dict[str, dict]:
     """Decide where each clip goes. A clear match counts on its own. A weak one (a crowd shot far from the speakers,
     say) still counts when its best spot in a recording sits exactly in the gap between the clips recorded just
-    before and just after it, in the same recording: cameras number their clips in order."""
+    before and just after it, in the same recording: cameras number their clips in order. A roll longer than a set
+    (the b-cam left running) can hold several sets: every other set it clearly contains goes in "also"."""
+    master_len = master_len or {}
     found = {}
     for n in names:
         best = max(scores[n].items(), key=lambda kv: kv[1][1], default=None)
         if best and confident(best[1][1], best[1][2]):
             found[n] = {"master": best[0], "offset": round(best[1][0], 3), "z": round(best[1][1], 1), "by": "sound"}
+            also = {m: round(v[0], 3) for m, v in scores[n].items()
+                    if m != best[0] and confident(v[1], v[2]) and durations[n] > master_len.get(m, float("inf"))}
+            if also:
+                found[n]["also"] = also
     order = sorted(names)
     for i, n in enumerate(order):
         if n in found:
@@ -146,8 +166,9 @@ def sync(masters: dict[str, str], cams: list[str], cache: Path) -> dict[str, dic
     for n, p in by_name.items():
         f = audio_features(p)
         durations[n] = len(f) * SYNC_HOP / SYNC_RATE
-        scores[n] = {m: best_offset(mf, f) for m, mf in feats.items() if 0 < len(f) <= len(mf)}
-    found = place_clips(list(by_name), scores, durations)
+        scores[n] = {m: match(mf, f) for m, mf in feats.items() if len(f) and len(mf)}
+    found = place_clips(list(by_name), scores, durations,
+                        {m: len(mf) * SYNC_HOP / SYNC_RATE for m, mf in feats.items()})
     for n, v in found.items():
         v.update(path=by_name[n], duration=round(durations[n], 3))
     path.write_text(json.dumps({"key": want, "sync": found}, indent=1))
@@ -173,12 +194,13 @@ def covering(start: float, end: float, master: str, synced: dict[str, dict]) -> 
     """The synced b-cam clips that overlap [start, end] of the master, each with where the moment begins in it."""
     out = []
     for name, s in synced.items():
-        if s["master"] != master:
+        offset = s["offset"] if s["master"] == master else s.get("also", {}).get(master)
+        if offset is None:
             continue
-        a, b = max(start, s["offset"]), min(end, s["offset"] + s["duration"])
+        a, b = max(start, offset), min(end, offset + s["duration"])
         if b - a >= MIN_OVERLAP:
             out.append(dict(s, name=name, from_t=round(a - start, 3), to_t=round(b - start, 3),
-                            shift=round(start - s["offset"], 3)))   # cam time = moment time + shift
+                            shift=round(start - offset, 3)))         # cam time = moment time + shift
     return sorted(out, key=lambda c: c["from_t"])
 
 
@@ -329,6 +351,127 @@ def plan_cut(duration: float, laughs: list[dict], pauses: list[float], cams: lis
     return pieces
 
 
+# ---- following the comic across the stage ----------------------------------------------------------------------
+
+TRACK_FPS = 4                 # looks a second at the main angle to find the comic
+DEAD_ZONE = 0.22              # the comic may drift this far off centre (a share of the crop's width) before it moves
+GLIDE = 0.8                   # a move to recentre takes this long, eased in and out like an operator's pan
+MIN_HOLD = 1.0                # and the frame holds at least this long after a move
+
+
+def track(source: str, start: float, end: float, cache: Path | None = None) -> list[tuple[float, float | None]]:
+    """Where the comic stands across the main (wide) angle: (seconds from start, centre as a share of the frame
+    width, or None when no one was found), TRACK_FPS times a second. A people detector finds the standing figures;
+    the tallest one (the person on stage, not heads in the audience) near the last position wins."""
+    import cv2
+
+    key = f"{Path(source).name}_{start:.2f}_{end:.2f}.json"
+    if cache:
+        try:
+            return [tuple(x) for x in json.loads((Path(cache) / key).read_text())]
+        except (OSError, ValueError):
+            pass
+    w, h = 640, 360
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+                          "-i", source, "-vf", f"fps={TRACK_FPS},scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                          "-"], capture_output=True, stdin=subprocess.DEVNULL).stdout
+    frames = np.frombuffer(raw, np.uint8)[:len(raw) // (w * h * 3) * w * h * 3].reshape(-1, h, w, 3)
+    hog = cv2.HOGDescriptor()
+    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+    out, last = [], None
+    for i, f in enumerate(frames):
+        boxes, weights = hog.detectMultiScale(f, winStride=(8, 8), padding=(8, 8), scale=1.05)
+        people = [((x + bw / 2) / w, bh / h, float(wt)) for (x, y, bw, bh), wt in zip(boxes, np.ravel(weights))
+                  if bh >= 0.3 * h]
+        if people:
+            tallest = max(p[1] for p in people)
+            people = [p for p in people if p[1] >= 0.7 * tallest]
+            x = min(people, key=lambda p: abs(p[0] - last) if last is not None else -p[2])[0]
+            last = x
+            out.append((round(i / TRACK_FPS, 3), round(x, 4)))
+        else:
+            out.append((round(i / TRACK_FPS, 3), None))
+    if cache:
+        Path(cache).mkdir(parents=True, exist_ok=True)
+        (Path(cache) / key).write_text(json.dumps(out))
+    return out
+
+
+def crop_share(src_w: int, src_h: int) -> float:
+    """How much of the main angle's width a full-height 9:16 crop takes."""
+    return min(1.0, src_h * 9 / 16 / src_w)
+
+
+def camera_path(samples: list[tuple[float, float | None]], t0: float, t1: float, cw: float) -> list[tuple[float, float]]:
+    """A virtual camera operator for one stretch of the main angle: keyframes (time, crop centre) that hold still
+    while the comic stays near the middle and glide to recentre when they walk off it. Each stretch starts centred on
+    the comic, since it follows a cut (the cut hides the reframe)."""
+    near = [(t, x) for t, x in samples if t0 - 0.5 <= t <= t1 + 0.5]
+    found = [x for _, x in near if x is not None]
+    lo, hi = cw / 2, 1 - cw / 2
+
+    def clamp(c):
+        return round(min(max(c, lo), hi), 4)
+
+    if not found:
+        return [(t0, clamp(0.5)), (t1, clamp(0.5))]
+    xs, prev = [], found[0]
+    for _, x in near:                                    # gaps hold the last place the comic was seen
+        prev = x if x is not None else prev
+        xs.append(prev)
+    xs = [float(np.median(xs[max(0, i - 2):i + 3])) for i in range(len(xs))]    # gestures aren't moves
+    times = [t for t, _ in near]
+    start_x = next((x for t, x in zip(times, xs) if t >= t0), xs[0])
+    c = clamp(start_x)
+    keys, busy = [(t0, c)], t0
+    for t, x in zip(times, xs):
+        if t < max(busy, t0) or t >= t1 - 0.3:
+            continue
+        if abs(x - c) > DEAD_ZONE * cw and abs(clamp(x) - c) > 0.01:
+            end = min(t + GLIDE, t1)
+            keys += [(round(t, 3), c), (round(end, 3), clamp(x))]
+            c, busy = clamp(x), end + MIN_HOLD
+    keys.append((t1, c))
+    return keys
+
+
+def path_at(keys: list[tuple[float, float]], t: float) -> float:
+    for (ta, ca), (tb, cb) in zip(keys, keys[1:]):
+        if t <= tb:
+            u = 0.0 if tb <= ta else min(max((t - ta) / (tb - ta), 0.0), 1.0)
+            return ca + (cb - ca) * (3 * u * u - 2 * u * u * u)
+    return keys[-1][1]
+
+
+def crop_x_expr(keys: list[tuple[float, float]], t0: float, src_w: int, cw_px: int) -> str:
+    """An ffmpeg expression for the crop's left edge, in pixels, over a piece starting at t0 (moment time)."""
+    def px(c):
+        return int(round(min(max(c * src_w - cw_px / 2, 0), src_w - cw_px)))
+
+    expr = str(px(keys[-1][1]))
+    for (ta, ca), (tb, cb) in reversed(list(zip(keys, keys[1:]))):
+        a, b = ta - t0, tb - t0
+        if px(ca) == px(cb) or b <= a:
+            seg = str(px(ca))
+        else:
+            u = f"((t-{a:.3f})/{b - a:.3f})"
+            seg = f"{px(ca)}+{px(cb) - px(ca)}*(3*{u}*{u}-2*{u}*{u}*{u})"
+        expr = f"if(lt(t,{b:.3f}),{seg},{expr})"
+    return expr
+
+
+def moves(keys: list[tuple[float, float]]) -> int:
+    return sum(abs(cb - ca) > 1e-4 for (_, ca), (_, cb) in zip(keys, keys[1:]))
+
+
+def resting_place(keys: list[tuple[float, float]]) -> float:
+    """One still framing for a stretch in Resolve: where the camera path spends most of its time."""
+    t0, t1 = keys[0][0], keys[-1][0]
+    if t1 <= t0:
+        return keys[0][1]
+    return round(float(np.median([path_at(keys, t0 + (t1 - t0) * i / 50) for i in range(51)])), 4)
+
+
 def main_framing(source: str, start: float, end: float) -> float:
     """Where to center the vertical crop of the main (landscape) angle for this moment: on the performer's face
     when one is found, else the middle. (A two-person stack isn't used here: the b-cam angles carry the variety.)"""
@@ -354,8 +497,9 @@ def render_moment(pick: dict, source: str, src_w: int, src_h: int, pieces: list[
         seg = work / f"{i:03d}.mp4"
         if p["angle"] == "main":
             cw = min(src_w, round(src_h * 9 / 16) // 2 * 2)
-            x = int(min(max(cx * src_w - cw / 2, 0), src_w - cw))
-            vf = f"crop={cw}:{src_h}:{x}:0,scale={framing.OUT_W}:{framing.OUT_H}:flags=lanczos,setsar=1"
+            keys = p.get("keys") or [(p["t0"], cx), (p["t1"], cx)]
+            x = crop_x_expr(keys, p["t0"], src_w, cw)
+            vf = f"crop={cw}:{src_h}:'{x}':0,scale={framing.OUT_W}:{framing.OUT_H}:flags=lanczos,setsar=1"
             src, t = source, pick["start"] + p["t0"]
         else:
             c = cams[p["angle"]]
@@ -390,6 +534,8 @@ RESOLVE_SCRIPT = r'''# roughcut multicam: build each moment as a timeline: rough
 # Workspace > Console > Py3, then:  exec(open("__PATH__").read())
 import json
 
+BCAM_ROTATE = 0  # if the b-cam shots come out sideways, set this to 90 (or -90), delete the timelines and run again
+
 PLAN = json.loads(r"""__PLAN__""")
 
 
@@ -407,17 +553,43 @@ pm = get_resolve().GetProjectManager()
 project = pm.GetCurrentProject() or pm.CreateProject("roughcut multicam")
 pool = project.GetMediaPool()
 root = pool.GetRootFolder()
-bin_ = next((f for f in root.GetSubFolderList() if f.GetName() == "roughcut multicam"), None) \
-    or pool.AddSubFolder(root, "roughcut multicam")
-known = {}
+
+
+def subfolder(parent, name):
+    return next((f for f in parent.GetSubFolderList() if f.GetName() == name), None) or pool.AddSubFolder(parent, name)
+
+
+bin_ = subfolder(root, "roughcut multicam")
+reactions_bin = subfolder(bin_, "Audience reactions")
+known, where = {}, {}
 folders = [root]
 while folders:
     fo = folders.pop()
     folders += fo.GetSubFolderList()
     for c in fo.GetClipList():
         known[c.GetClipProperty("File Path")] = c
-wanted = sorted({PLAN["source"]} | {c["path"] for m in PLAN["moments"] for c in m["angles"]}
-                | ({PLAN["board"]} if PLAN.get("board") else set()))
+        where[c.GetClipProperty("File Path")] = fo.GetUniqueId()
+
+# every audience shot with a visible reaction goes in its own folder, marked at the reaction, for swapping by hand
+reaction_paths = [r["path"] for r in PLAN["reactions"]]
+missing = [p for p in reaction_paths if p not in known]
+if missing:
+    pool.SetCurrentFolder(reactions_bin)
+    for item in pool.ImportMedia(missing) or []:
+        known[item.GetClipProperty("File Path")] = item
+move = [known[p] for p in reaction_paths if p in known and where.get(p) == bin_.GetUniqueId()]
+if move:
+    pool.MoveClips(move, reactions_bin)   # from an earlier run, when they sat in the main bin
+for r in PLAN["reactions"]:
+    item = known.get(r["path"])
+    if item is None:
+        continue
+    have = item.GetMarkers() or {}
+    if r["frame"] not in have:
+        item.AddMarker(r["frame"], "Yellow", f"reaction ({r['level']})", r["note"], 1)
+
+wanted = sorted({PLAN["source"]} | {c["path"] for m in PLAN["moments"] for c in m["angles"] + m["pieces"]
+                                     if c.get("path")} | ({PLAN["board"]} if PLAN.get("board") else set()))
 missing = [p for p in wanted if p not in known]
 if missing:
     pool.SetCurrentFolder(bin_)
@@ -427,56 +599,92 @@ lost = [p for p in wanted if p not in known]
 if lost:
     raise SystemExit("roughcut: couldn't import " + ", ".join(lost) + ". Is the drive connected?")
 
+END_FIX = None   # Resolve's endFrame is inclusive in some versions and exclusive in others: found on the first clip
+
 
 def place(timeline, path, src_in, frames, rec, track, media_type=1):
-    info = {"mediaPoolItem": known[path], "startFrame": src_in, "endFrame": src_in + frames - 1, "recordFrame": rec,
-            "trackIndex": track, "mediaType": media_type}
+    global END_FIX
+    info = {"mediaPoolItem": known[path], "startFrame": src_in, "endFrame": src_in + frames - 1 + (END_FIX or 0),
+            "recordFrame": rec, "trackIndex": track, "mediaType": media_type}
     got = pool.AppendToTimeline([info])
-    return got[0] if got else None
+    if not got:
+        return None
+    if END_FIX is None:
+        END_FIX = 1 if frames - got[0].GetDuration() == 1 else 0
+        if END_FIX:
+            print("roughcut: Resolve's endFrame excludes the last frame here; placing every clip one frame longer")
+            timeline.DeleteClips(got)
+            info["endFrame"] += 1
+            got = pool.AppendToTimeline([info])
+            if not got:
+                return None
+    return got[0]
 
+
+def frame_main(item, spec):
+    item.SetProperty("ZoomX", spec["zoom"])
+    item.SetProperty("ZoomY", spec["zoom"])
+    item.SetProperty("Pan", spec["pan"])
+
+
+def frame_bcam(item, clip):
+    item.SetProperty("ZoomX", clip["zoom"])
+    item.SetProperty("ZoomY", clip["zoom"])
+    if BCAM_ROTATE:
+        item.SetProperty("RotationAngle", float(BCAM_ROTATE))
+    if clip.get("lut") and PLAN.get("lut"):
+        try:
+            return bool(item.SetLUT(1, PLAN["lut"]))
+        except Exception:
+            pass
+    return False
+
+
+existing = set()
+for i in range(1, project.GetTimelineCount() + 1):
+    existing.add(project.GetTimelineByIndex(i).GetName())
 
 for m in PLAN["moments"]:
-    timeline = pool.CreateEmptyTimeline(m["name"])
+    name, k = m["name"], 2
+    while name in existing:
+        name, k = f"{m['name']} ({k})", k + 1
+    timeline = pool.CreateEmptyTimeline(name)
     if timeline is None:
-        print("roughcut: couldn't create", m["name"], "(a timeline with that name may exist)")
+        print("roughcut: couldn't create", name)
         continue
+    existing.add(name)
     project.SetCurrentTimeline(timeline)
     timeline.SetSetting("useCustomSettings", "1")
     timeline.SetSetting("timelineResolutionWidth", "1080")
     timeline.SetSetting("timelineResolutionHeight", "1920")
+    timeline.SetSetting("timelineInputResMismatchBehavior", "centerCrop")   # 1:1 pixels, so the numbers line up
+    for rate in PLAN["rates"]:
+        if timeline.SetSetting("timelineFrameRate", rate):
+            break
     need = 2 + len(m["angles"])
     while timeline.GetTrackCount("video") < need:
         timeline.AddTrack("video")
     start = timeline.GetStartFrame()
-    misses, luts = 0, 0
-    # V1: roughcut's cut
+    misses, short = 0, 0
+    # V1: roughcut's cut, each shot at its planned frame
     for p in m["pieces"]:
         item = place(timeline, p["path"], p["src_in"], p["frames"], start + p["rec"], 1)
         if not item:
             misses += 1
             continue
+        short += item.GetDuration() < p["frames"]
         if p["angle"] == "main":
-            item.SetProperty("ZoomX", m["zoom"])
-            item.SetProperty("ZoomY", m["zoom"])
-            item.SetProperty("Pan", m["pan"])
-        elif p.get("lut") and PLAN.get("lut"):
-            try:
-                luts += bool(item.SetLUT(1, PLAN["lut"]))
-            except Exception:
-                pass
-    # V2: the main angle, whole; V3 and up: each b-cam angle where it covers the moment
+            frame_main(item, p)
+        else:
+            frame_bcam(item, p)
+    # V2: the main angle, whole; V3 and up: each synced b-cam angle where it covers the moment
     main = place(timeline, PLAN["source"], m["main_in"], m["frames"], start, 2)
     if main:
-        main.SetProperty("ZoomX", m["zoom"])
-        main.SetProperty("ZoomY", m["zoom"])
-        main.SetProperty("Pan", m["pan"])
+        frame_main(main, m)
     for k, a in enumerate(m["angles"], 3):
         item = place(timeline, a["path"], a["src_in"], a["frames"], start + a["rec"], k)
-        if item and a.get("lut") and PLAN.get("lut"):
-            try:
-                item.SetLUT(1, PLAN["lut"])
-            except Exception:
-                pass
+        if item:
+            frame_bcam(item, a)
     for k in range(2, need + 1):
         try:
             timeline.SetTrackEnable("video", k, False)     # stacked for re-cutting, hidden from the output
@@ -492,16 +700,52 @@ for m in PLAN["moments"]:
         place(timeline, PLAN["source"], m["main_in"], m["frames"], start, 1, 2)
     for mk in m["markers"]:
         timeline.AddMarker(mk["frame"], mk["color"], mk["name"], mk["note"], 1)
-    print(f"roughcut: built '{m['name']}': {len(m['pieces']) - misses} pieces"
-          + (f" ({misses} FAILED to place)" if misses else "") + f", {len(m['angles'])} b-cam angle(s) stacked")
-print("roughcut: V1 is the cut; V2 the main angle and V3 up the b-cam angles (switched off). Markers: Yellow = laughs")
+    placed = len(timeline.GetItemListInTrack("video", 1) or [])
+    print(f"roughcut: built '{name}': {placed} of {len(m['pieces'])} shots on V1"
+          + (f" ({misses} FAILED to place)" if misses else "")
+          + (f" ({short} came out short: check for gaps)" if short else "")
+          + f", {len(m['angles'])} synced b-cam angle(s) stacked")
+print("roughcut: V1 is the cut; V2 the main angle and V3 up the synced b-cam angles (switched off). "
+      "Yellow markers = laughs, purple = the comic walks during that shot (Smart Reframe it). Every audience reaction is in 'roughcut multicam/Audience reactions', marked at the "
+      "reaction. If the b-cam shots look sideways, set BCAM_ROTATE = 90 at the top of this script and run it again.")
 '''
 
 
+def fill_zoom(path: str) -> float:
+    """The zoom that fills a 1080x1920 timeline with a b-cam clip at 1:1 pixels, its rotation applied (a camera
+    held sideways records a landscape file marked "rotate 90")."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", path],
+                         capture_output=True, text=True).stdout
+    try:
+        st = json.loads(out)["streams"][0]
+        w, h = int(st["width"]), int(st["height"])
+    except (ValueError, KeyError, IndexError):
+        return 1.0
+    rot = next((abs(int(float(d["rotation"]))) for d in st.get("side_data_list", []) if "rotation" in d),
+               abs(int(st.get("tags", {}).get("rotate", 0) or 0)))
+    if rot % 180 == 90:
+        w, h = h, w
+    return round(max(1080 / w, 1920 / h), 4)
+
+
+def timeline_rates(fps: float) -> list[str]:
+    for nominal in (23.976, 29.97, 59.94):
+        if abs(fps - nominal) < 0.01:
+            return [str(round(fps, 3)), str(nominal)]
+    return [str(round(fps))]
+
+
 def write_resolve_script(moments: list[dict], source: str, src_w: int, src_h: int, out: Path, cube: str | None,
-                         board: dict | None = None) -> Path:
-    """The Resolve script for one set's moments."""
+                         board: dict | None = None, reactions: list[dict] | None = None) -> Path:
+    """The Resolve script for one set's moments. reactions: the audience shots to collect in their own folder."""
     from .resolve_export import transforms
+
+    zooms = {}
+
+    def zoom_of(path):
+        if path not in zooms:
+            zooms[path] = fill_zoom(path)
+        return zooms[path]
 
     src_fps = recap.video_fps(source)
     lut = None
@@ -515,17 +759,23 @@ def write_resolve_script(moments: list[dict], source: str, src_w: int, src_h: in
         counts = recap.frame_counts([(p["t0"], p["t1"]) for p in pieces], 0.0)
         total = sum(counts)
         layer = transforms("face", pick.get("main_cx", 0.5), src_w, src_h)[0]
-        rec, plan_pieces = 0, []
+        rec, plan_pieces, walks = 0, [], []
         for p, n in zip(pieces, counts):
             if p["angle"] == "main":
+                # one clip per stretch, framed where the comic mostly is: no reframe cuts, ready for Smart Reframe
+                c = resting_place(p["keys"]) if p.get("keys") else pick.get("main_cx", 0.5)
+                framing_c = transforms("face", c, src_w, src_h)[0]
                 plan_pieces.append({"angle": "main", "path": str(Path(source).resolve()),
-                                    "src_in": int(round((pick["start"] + p["t0"]) * src_fps)), "frames": n, "rec": rec})
+                                    "src_in": int(round((pick["start"] + p["t0"]) * src_fps)), "frames": n,
+                                    "rec": rec, "zoom": framing_c["zoom"], "pan": framing_c["pan"]})
+                if p.get("keys") and moves(p["keys"]):
+                    walks.append(rec)
             else:
                 c = lookup[p["angle"]]
                 f = recap.video_fps(c["path"])
                 plan_pieces.append({"angle": p["angle"], "path": str(Path(c["path"]).resolve()),
                                     "src_in": int(round(p["cam_in"] * f)), "frames": max(1, int(round(n * f / recap.FPS))),
-                                    "rec": rec, "lut": bool(c.get("cube"))})
+                                    "rec": rec, "lut": bool(c.get("cube")), "zoom": zoom_of(c["path"])})
             rec += n
         angles = []
         for c in cams.values():
@@ -533,9 +783,13 @@ def write_resolve_script(moments: list[dict], source: str, src_w: int, src_h: in
             a = int(round(c["from_t"] * recap.FPS))
             angles.append({"name": c["name"], "path": str(Path(c["path"]).resolve()), "rec": a,
                            "src_in": int(round((c["from_t"] + c["shift"]) * f)),
-                           "frames": max(1, int(round((c["to_t"] - c["from_t"]) * f))), "lut": bool(c.get("cube"))})
+                           "frames": max(1, int(round((c["to_t"] - c["from_t"]) * f))), "lut": bool(c.get("cube")),
+                           "zoom": zoom_of(c["path"])})
         markers = [{"frame": int(round(lg["start"] * recap.FPS)), "color": "Yellow", "name": f"laugh ({lg.get('size', '')})",
                     "note": ""} for lg in m["laughs"] if 0 <= lg["start"] < total / recap.FPS]
+        markers += [{"frame": f, "color": "Purple", "name": "comic moves",
+                     "note": "the comic walks during this shot: Smart Reframe it (the preview MP4 pans with them)"}
+                    for f in walks]
         entry = {"name": m["name"], "pieces": plan_pieces, "angles": angles, "frames": int(round(total * src_fps / recap.FPS)),
                  "main_in": int(round(pick["start"] * src_fps)), "zoom": layer["zoom"], "pan": layer["pan"],
                  "markers": markers}
@@ -544,7 +798,15 @@ def write_resolve_script(moments: list[dict], source: str, src_w: int, src_h: in
             entry["board_in"] = int(round((pick["start"] + board["shift"]) * bf))
             entry["board_frames"] = int(round(total * bf / recap.FPS))
         plan_moments.append(entry)
-    plan = {"source": str(Path(source).resolve()), "moments": plan_moments, "lut": lut,
+    plan_reactions = []
+    for c in reactions or []:
+        level = (c.get("energy", 3) - 1) / 4
+        plan_reactions.append({"path": str(Path(c["path"]).resolve()),
+                               "frame": int(round(c.get("seen_t", 0.0) * recap.video_fps(c["path"]))),
+                               "level": "big" if level >= 0.7 else "medium" if level >= 0.4 else "small",
+                               "note": str(c.get("note", ""))})
+    plan = {"source": str(Path(source).resolve()), "moments": plan_moments, "lut": lut, "reactions": plan_reactions,
+            "rates": timeline_rates(src_fps),
             "board": str(Path(board["path"]).resolve()) if board else None}
     path = Path(out) / "resolve_multicam_timelines.py"
     path.write_text(RESOLVE_SCRIPT.replace("__PLAN__", json.dumps(plan)).replace("__PATH__", str(path.resolve())))
@@ -573,7 +835,7 @@ def pauses_in(folder: Path, start: float, end: float) -> list[float]:
 
 
 def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = True, log: str = "auto",
-        exposure: float = 1.0, max_minutes: float = 5.0, render_video: bool = True, model: str | None = None,
+        exposure: float = 1.0, max_minutes: float = 60.0, render_video: bool = True, model: str | None = None,
         borrow: bool = True, use_panns: bool = True) -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -591,7 +853,8 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
             print(f"  skipping {f.name}: its source {src} isn't reachable")
             continue
         sets[f.name] = {"folder": f, "source": src, "picks": info["clips"]}
-    cams = [v for v in stills.find_videos([bcam], max_minutes)]
+    sources = {str(Path(v["source"]).resolve()) for v in sets.values()}
+    cams = [v for v in stills.find_videos([bcam], max_minutes) if str(Path(v).resolve()) not in sources]
     print(f"Syncing {len(cams)} b-cam clip(s) to {len(sets)} recording(s) by sound")
     synced = sync({k: v["source"] for k, v in sets.items()}, cams, work)
     print(f"  {len(synced)} clip(s) found their place; {len(cams) - len(synced)} were shot outside these recordings")
@@ -645,10 +908,21 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
     labeled = list(looked.values())
     framing_at = {}                                     # (set, pick start) -> where the comic is in the main angle
 
+    tracks = {}
+
+    def comic_track(k, pick):
+        key = (k, pick["start"])
+        if key not in tracks:
+            tracks[key] = track(sets[k]["source"], pick["start"], pick["end"], work / "track")
+        return tracks[key]
+
     def comic_x(k, pick):
+        """Where the comic mostly stands during a pick (for the frame Claude sees, and the stacked main angle)."""
         key = (k, pick["start"])
         if key not in framing_at:
-            framing_at[key] = main_framing(sets[k]["source"], pick["start"], pick["end"])
+            seen = [x for _, x in comic_track(k, pick) if x is not None]
+            framing_at[key] = float(np.median(seen)) if seen else \
+                main_framing(sets[k]["source"], pick["start"], pick["end"])
         return framing_at[key]
 
     comics = {}                                         # set -> Claude's label for the comic on stage in it
@@ -726,6 +1000,15 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
             lookup = dict({c["name"]: c for c in set_pool}, **cams)
             cx = comic_x(k, pick)
             pick = dict(pick, main_cx=cx)
+            path_track = comic_track(k, pick)
+            share = crop_share(media.width, media.height)
+            for p in pieces:
+                if p["angle"] == "main":
+                    if any(x is not None for _, x in path_track):
+                        p["keys"] = camera_path(path_track, p["t0"], p["t1"], share)
+                    else:
+                        p["keys"] = [(p["t0"], cx), (p["t1"], cx)]
+            walking = sum(moves(p["keys"]) for p in pieces if p.get("keys"))
             name = f"{n:02d} {pick.get('title') or k}"[:60]
             moments.append({"name": name, "pick": pick, "pieces": pieces, "cams": cams, "lookup": lookup,
                             "laughs": laughs})
@@ -733,14 +1016,19 @@ def run(inputs, bcam: str, out: Path, board: str | None = None, use_llm: bool = 
             crowds = sum(p.get("kind") == "crowd" for p in pieces)
             borrowed = sum(p.get("synced") is False for p in pieces)
             print(f"  {k} #{n}: {dur:.0f}s, {len(cams)} synced b-cam angle(s), {cutaways} cutaway(s) "
-                  f"({crowds} to the audience, {borrowed} borrowed)")
+                  f"({crowds} to the audience, {borrowed} borrowed), the framing follows the comic"
+                  + (f" ({walking} pan(s) in the preview)" if walking else ""))
             if render_video:
                 b = {"path": board, "shift": board_info["shifts"][k]} if board_info and k in board_info["shifts"] else None
                 render_moment(pick, s["source"], media.width, media.height, pieces, lookup,
                               set_out / f"{n:02d}_multicam.mp4", work / k / f"{n:02d}", b)
+        reactions = {c["name"]: c for c in set_pool}
+        for m in moments:
+            reactions.update({n: c for n, c in m["cams"].items() if c.get("kind") == "crowd" and c.get("engaged", True)})
         script = write_resolve_script(moments, s["source"], media.width, media.height, set_out, cube_path,
                                       {"path": board, "shift": board_info["shifts"][k]}
-                                      if board_info and k in board_info["shifts"] else None)
+                                      if board_info and k in board_info["shifts"] else None,
+                                      sorted(reactions.values(), key=lambda c: c["name"]))
         def labels(m):
             names = set(m["cams"]) | {p["angle"] for p in m["pieces"] if p["angle"] != "main"}
             return {n: {x: m["lookup"][n].get(x) for x in ("kind", "engaged", "performer", "energy", "note")}
@@ -767,6 +1055,9 @@ def main(argv=None):
     ap.add_argument("--exposure", type=float, default=1.0)
     ap.add_argument("--no-llm", action="store_true", help="no Claude labels: b-cam clips are all stage angles")
     ap.add_argument("--no-render", action="store_true", help="write the plans and Resolve script only")
+    ap.add_argument("--max-minutes", type=float, default=60.0, help="skip b-cam files longer than this (default 60, "
+                    "so a whole-night main recording sitting in the same folder is left out); raise it if the b-cam "
+                    "rolled through the whole night")
     ap.add_argument("--no-panns", action="store_true", help="don't listen for laughter in the b-cam clips")
     ap.add_argument("--synced-only", action="store_true", help="only cut to audience shots synced to that laugh; "
                     "don't borrow reactions from elsewhere in the night")
@@ -774,7 +1065,7 @@ def main(argv=None):
     first = Path(a.inputs[0])
     out = Path(a.out) if a.out else first.parent / f"{first.name}_multicam"
     run(a.inputs, a.bcam, out, a.board, not a.no_llm, a.log, a.exposure, render_video=not a.no_render,
-        borrow=not a.synced_only, use_panns=not a.no_panns)
+        borrow=not a.synced_only, use_panns=not a.no_panns, max_minutes=a.max_minutes)
 
 
 if __name__ == "__main__":

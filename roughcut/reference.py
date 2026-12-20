@@ -27,6 +27,7 @@ DEFAULT_STYLE = {
     "angle_runs": False,    # the same moment from two or three framings back to back (wide, medium, close)
     "open_room": True,      # open on the room
     "end_on": "crowd",      # crowd, stage or room
+    "story_order": False,   # shots in the order they were filmed, so the edit follows the event
     "favor": [],
     "avoid": [],
     "notes": "",
@@ -153,6 +154,8 @@ direction asks for it:
   the same person) instead of one shot per moment
 - cut_on: "beat_and_snare" (cuts on the beat and the snare's off-beat accents) or "beat" (on the beat only)
 - end_on: "crowd", "stage" or "room"
+- story_order: whether the shots should follow the order the event happened (arrival, then the program, then the
+  close), as when the direction asks to keep the order of service or tell the day's story; otherwise false
 - favor: up to 6 short phrases for moments to favor; avoid: up to 6 for moments to avoid
 - notes: one or two sentences on the feel to aim for
 Base it on what the references actually do, as their notes ask, and what the direction asks for. A reference's
@@ -165,10 +168,11 @@ BRIEF_SCHEMA = {
         "crowd_share": {"type": "number"}, "open_with_room": {"type": "boolean"}, "roll_call": {"type": "boolean"},
         "handoffs": {"type": "integer"}, "angle_runs": {"type": "boolean"},
         "cut_on": {"type": "string", "enum": ["beat_and_snare", "beat"]},
-        "end_on": {"type": "string", "enum": ["crowd", "stage", "room"]},
+        "end_on": {"type": "string", "enum": ["crowd", "stage", "room"]}, "story_order": {"type": "boolean"},
         "favor": {"type": "array", "items": {"type": "string"}}, "avoid": {"type": "array", "items": {"type": "string"}},
         "notes": {"type": "string"}},
-    "required": ["crowd_share", "open_with_room", "roll_call", "handoffs", "angle_runs", "cut_on", "end_on", "favor",
+    "required": ["crowd_share", "open_with_room", "roll_call", "handoffs", "angle_runs", "cut_on", "end_on",
+                 "story_order", "favor",
                  "avoid", "notes"],
     "additionalProperties": False,
 }
@@ -214,7 +218,8 @@ def apply_brief(style: dict, brief: dict) -> dict:
     except (TypeError, ValueError):
         share = 0.25
     style["crowd_every"] = 0 if share < 0.05 else max(1, int((1 - share) / share + 0.5 + 1e-9))
-    for key, field in (("open_room", "open_with_room"), ("flash", "roll_call"), ("angle_runs", "angle_runs")):
+    for key, field in (("open_room", "open_with_room"), ("flash", "roll_call"), ("angle_runs", "angle_runs"),
+                       ("story_order", "story_order")):
         if isinstance(brief.get(field), bool):
             style[key] = brief[field]
     try:

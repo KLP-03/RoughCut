@@ -70,6 +70,21 @@ class SyncTests(unittest.TestCase):
             self.assertNotIn("c3.wav", got)
             self.assertTrue((d / "work" / "sync.json").exists())
 
+    def test_long_roll_holds_several_sets(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            night = show_sound(300, 21)
+            write_wav(d / "set1.wav", night[int(40 * SR):int(100 * SR)])
+            write_wav(d / "set2.wav", night[int(150 * SR):int(220 * SR)])
+            write_wav(d / "roll.wav", room_copy(night, 20.0, 260.0, 22))     # the b-cam rolled through both
+            got = multicam.sync({"1": str(d / "set1.wav"), "2": str(d / "set2.wav")}, [str(d / "roll.wav")],
+                                d / "work")["roll.wav"]
+            places = {got["master"]: got["offset"], **got.get("also", {})}
+            self.assertAlmostEqual(places["1"], -20.0, delta=0.05)          # it started rolling 20 s before set 1
+            self.assertAlmostEqual(places["2"], -130.0, delta=0.05)
+            cov = multicam.covering(10.0, 30.0, "2", {"roll.wav": got})
+            self.assertEqual(cov[0]["shift"], 140.0)                         # set 2 at 10 s = roll at 140 s
+
     def test_weak_match_counts_only_between_its_neighbours(self):
         scores = {"C1": {"A": (10.0, 15.0, 4.0)}, "C2": {"A": (30.0, 5.5, 1.1)}, "C3": {"A": (50.0, 12.0, 3.0)},
                   "C4": {"A": (5.0, 5.5, 1.1)}, "C5": {"A": (80.0, 14.0, 3.0)}}
@@ -177,6 +192,16 @@ class CutTests(unittest.TestCase):
         self.assertEqual(names[1], "m")                            # not the same woman (from either clip) next
         self.assertEqual(names[2][0], "w")
 
+    def test_fill_zoom_follows_the_rotation_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            flat, turned = Path(d) / "flat.mp4", Path(d) / "turned.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=384x216:rate=24",
+                            "-t", "0.5", "-c:v", "libx264", str(flat)], check=True)
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-display_rotation", "90", "-i", str(flat),
+                            "-c", "copy", str(turned)], check=True)
+            self.assertAlmostEqual(multicam.fill_zoom(str(turned)), 5.0)    # 216x384 upright fills 1080x1920 at 5x
+            self.assertAlmostEqual(multicam.fill_zoom(str(flat)), 1920 / 216, places=3)
+
     def test_never_borrows_the_comic_on_stage(self):
         pool = [{"name": "a", "performer": "Comic in grey sweatshirt"}, {"name": "b", "performer": ""},
                 {"name": "c", "performer": "host in red"}, {"name": "d", "person": "comic in grey  sweatshirt"}]
@@ -190,6 +215,61 @@ class CutTests(unittest.TestCase):
         got = multicam.covering(40.0, 60.0, "A", synced)
         self.assertEqual([c["name"] for c in got], ["c1"])
         self.assertEqual((got[0]["from_t"], got[0]["to_t"], got[0]["shift"]), (0.0, 5.0, 10.0))
+
+
+class FollowTests(unittest.TestCase):
+    CW = 0.316                                                  # a 9:16 crop of a 16:9 frame
+
+    def test_holds_still_while_the_comic_stays_put(self):
+        samples = [(i / 4, 0.48 + 0.02 * ((i % 3) - 1)) for i in range(80)]   # small sways and gestures
+        keys = multicam.camera_path(samples, 0.0, 20.0, self.CW)
+        self.assertEqual(multicam.moves(keys), 0)
+        self.assertAlmostEqual(keys[0][1], 0.48, delta=0.03)
+
+    def test_glides_when_the_comic_walks(self):
+        samples = [(i / 4, 0.3 if i < 40 else 0.7) for i in range(80)]         # walks across at 10 s
+        keys = multicam.camera_path(samples, 0.0, 20.0, self.CW)
+        self.assertAlmostEqual(multicam.path_at(keys, 5.0), 0.3, delta=0.01)
+        self.assertAlmostEqual(multicam.path_at(keys, 15.0), 0.7, delta=0.01)
+        moving = [t for t in [i / 10 for i in range(200)] if 0.31 < multicam.path_at(keys, t) < 0.69]
+        self.assertLessEqual(max(moving) - min(moving), multicam.GLIDE)          # one smooth move, not a jump
+        self.assertEqual(multicam.moves(keys), 1)
+        self.assertIn(multicam.resting_place(keys), (0.3, 0.7))                  # Resolve: one still framing
+
+    def test_stays_inside_the_frame(self):
+        keys = multicam.camera_path([(i / 4, 0.02) for i in range(20)], 0.0, 5.0, self.CW)
+        self.assertAlmostEqual(keys[0][1], self.CW / 2, places=3)
+        keys = multicam.camera_path([(i / 4, None) for i in range(20)], 0.0, 5.0, self.CW)
+        self.assertEqual(keys[0][1], 0.5)
+
+    def test_crop_expression_follows_the_path(self):
+        samples = [(i / 4, 0.3 if i < 40 else 0.7) for i in range(80)]
+        keys = multicam.camera_path(samples, 2.0, 18.0, self.CW)
+        expr = multicam.crop_x_expr(keys, 2.0, 1920, 606)
+
+        with tempfile.TemporaryDirectory() as d:                 # let ffmpeg itself run the expression
+            out = Path(d) / "c.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            "color=black:size=1920x1080:rate=24000/1001:duration=16", "-vf",
+                            f"drawbox=x=0:y=0:w=960:h=1080:color=white:t=fill,crop=606:1080:'{expr}':0,scale=60:108",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], check=True)
+            for t in (2.0, 12.0):                                 # moment time 4 s and 14 s
+                px = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(out), "-frames:v", "1",
+                                     "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True).stdout
+                white = np.frombuffer(px, np.uint8).reshape(108, 60).mean() / 255
+                left = min(max(multicam.path_at(keys, 2.0 + t) * 1920 - 303, 0), 1920 - 606)
+                expected = min(max(960 - left, 0), 606) / 606     # how much of the crop is on the white half
+                self.assertAlmostEqual(white, expected, delta=0.06)
+
+    def test_no_one_found_on_a_test_pattern(self):
+        with tempfile.TemporaryDirectory() as d:
+            v = Path(d) / "v.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            "smptebars=size=640x360:rate=24", "-t", "2", "-c:v", "libx264", str(v)], check=True)
+            got = multicam.track(str(v), 0.0, 2.0, Path(d) / "cache")
+            self.assertEqual(len(got), 2 * multicam.TRACK_FPS)
+            self.assertTrue(all(x is None for _, x in got))
+            self.assertTrue((Path(d) / "cache").exists())
 
 
 class RunTests(unittest.TestCase):
@@ -231,6 +311,7 @@ class RunTests(unittest.TestCase):
             compile(script, "resolve", "exec")
             self.assertIn("C0001.mp4", script)
             self.assertIn("board.wav", script)
+            self.assertIn("Audience reactions", script)
 
     def test_borrowed_reaction_never_shows_the_comic_on_stage(self):
         with tempfile.TemporaryDirectory() as d:
@@ -267,6 +348,15 @@ class RunTests(unittest.TestCase):
             used = [p["angle"] for p in plan[0]["pieces"] if p["angle"] != "main"]
             self.assertIn("C0003.mp4", used)
             self.assertNotIn("C0002.mp4", used)                    # shows the comic who is on stage
+            script = (out / "set_roughcut" / "resolve_multicam_timelines.py").read_text()
+            resolve_plan = json.loads(script.split('r"""', 1)[1].split('"""', 1)[0])
+            imported = {resolve_plan["source"]} | {c["path"] for m in resolve_plan["moments"]
+                                                   for c in m["angles"] + m["pieces"]}
+            for m in resolve_plan["moments"]:                      # every shot on V1 is a file the script imports
+                for p in m["pieces"]:
+                    self.assertIn(p["path"], imported)
+            self.assertEqual([Path(r["path"]).name for r in resolve_plan["reactions"]], ["C0003.mp4"])
+            self.assertEqual(len(resolve_plan["moments"][0]["pieces"]), len(plan[0]["pieces"]))   # no reframe cuts
 
 
 if __name__ == "__main__":

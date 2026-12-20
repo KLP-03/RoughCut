@@ -602,6 +602,31 @@ class CliTests(unittest.TestCase):
             self.assertIsNone(run.call_args[1]["crowd_share"])
 
 
+
+class FrameRateAndStoryTests(unittest.TestCase):
+    def test_frame_rate_with_extra_ffprobe_output(self):
+        from unittest import mock
+        outs = ["60000/1001\n\n", "60000/1001\nDisplay Matrix,rotation=90\n", "0/0\n24000/1001\n", "garbage\n"]
+        want = [60000 / 1001, 60000 / 1001, 24000 / 1001, recap.FPS]
+        for out, w in zip(outs, want):
+            with mock.patch.object(recap.subprocess, "run", return_value=mock.Mock(stdout=out)):
+                self.assertAlmostEqual(recap.video_fps("x.mp4"), w)
+
+    def test_story_order_follows_when_each_clip_was_filmed(self):
+        def clip(name, at, kind="stage"):
+            return {"name": name, "video": name, "kind": kind, "shot_at": at, "duration": 6.0, "energy": 3,
+                    "rows": [{"t": t / 2, "score": 10.0, "move": 1.0, "speech": 0.6, "laugh": 0.0} for t in range(13)],
+                    "windows": {}, "person": name}
+        clips = [clip("late", 300.0), clip("early", 100.0, "room"), clip("middle", 200.0, "crowd"),
+                 clip("later", 400.0)]
+        slots = [(0.0, 0.8), (0.8, 1.6), (1.6, 2.4), (2.4, 3.2)]
+        free = recap.sequence(clips, slots, rng=np.random.default_rng(1), style={"story_order": False})
+        story = recap.sequence(clips, slots, rng=np.random.default_rng(1), style={"story_order": True})
+        self.assertEqual(sorted(s["clip"] for s in free), sorted(s["clip"] for s in story))   # the same shots...
+        self.assertEqual([s["clip"] for s in story], ["early", "middle", "late", "later"])     # ...in filmed order
+        for s in story:
+            self.assertLessEqual(s["out"], 6.0)
+
 if __name__ == "__main__":
     unittest.main()
 

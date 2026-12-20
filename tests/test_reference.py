@@ -133,5 +133,16 @@ class BriefTests(unittest.TestCase):
             self.assertEqual(style["target"], reference.DEFAULT_STYLE["target"])
 
 
+
+class StoryOrderBriefTests(unittest.TestCase):
+    def test_brief_can_turn_on_story_order(self):
+        from roughcut import reference
+        base = dict(reference.DEFAULT_STYLE, **{"from": "defaults"})
+        self.assertFalse(base["story_order"])
+        brief = {"crowd_share": 0.25, "open_with_room": True, "roll_call": False, "handoffs": 0, "angle_runs": False,
+                 "cut_on": "beat", "end_on": "room", "story_order": True, "favor": [], "avoid": [], "notes": ""}
+        self.assertTrue(reference.apply_brief(base, brief)["story_order"])
+        self.assertIn("story_order", reference.BRIEF_SCHEMA["required"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@ The source footage is only read.
 """
 import argparse
 import json
+import os
 import math
 import subprocess
 from pathlib import Path
@@ -803,6 +804,9 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
         uses[who] = uses.get(who, 0) + 1
         chosen[idx] = {"clip": c, "in": t0, "kind": ch_kind}
 
+    if st.get("story_order"):
+        chosen = story_order(chosen, slots, kinds)
+
     shots = []
     for idx, ch in enumerate(chosen):
         a, b = slots[idx]
@@ -829,6 +833,28 @@ def sequence(clips: list[dict], slots: list[tuple[float, float]], kinds: list[st
         shots[0]["duration"] = round(shots[0]["song_end"] - shots[0]["song_start"], 3)
         shots[0]["out"] = round(shots[0]["in"] + shots[0]["duration"], 3)
     return shots
+
+
+def story_order(chosen: list, slots: list[tuple[float, float]], kinds: list[str]) -> list:
+    """The same shots, put in the order they were filmed, so the edit follows the event (arrival, then the service,
+    then the close). Each shot finds the best moment of its clip for its new length; if one no longer fits, the
+    order the editor chose stays."""
+    filled = [i for i, ch in enumerate(chosen) if ch]
+    picks = sorted((chosen[i] for i in filled),
+                   key=lambda ch: (ch["clip"].get("shot_at", 0.0), ch["clip"]["name"], ch["in"]))
+    out = list(chosen)
+    taken = {}
+    for idx, ch in zip(filled, picks):
+        c = ch["clip"]
+        need = slots[idx][1] - slots[idx][0]
+        mode = "handoff" if ch.get("kind") == "handoff" else c.get("kind", "stage")
+        w = best_window(c["rows"], c["duration"], need, taken.get(c["name"], ()), mode,
+                        c.get("handoff_t") if mode == "handoff" else c.get("seen_t"))
+        if w is None:
+            return chosen
+        taken.setdefault(c["name"], []).append((w[0], w[0] + need))
+        out[idx] = dict(ch, **{"in": w[0]})
+    return out
 
 
 def roll_call(clips: list[dict], start: float, end: float, frames: int = FLASH_FRAMES) -> list[dict]:
@@ -1012,13 +1038,31 @@ def render(shots: list[dict], song_path: str, song_start: float, music_len: floa
 
 
 def video_fps(path: str) -> float:
+    """A clip's frame rate. Newer ffprobe prints more than the rate here (a rotated phone or camera clip adds its
+    display matrix, a timecode track adds a line), so the first real fraction is taken."""
+    import re
+
     out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
-                          "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout.strip()
+                          "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout
+    for a, b in re.findall(r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)", out):
+        if float(a) > 0 and float(b) > 0:
+            return float(a) / float(b)
+    return FPS
+
+
+def recorded_at(path: str) -> float:
+    """When a clip was filmed (seconds since 1970): the camera's creation time, else the file's. For story order."""
+    from datetime import datetime
+
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time", "-of",
+                          "default=nw=1:nk=1", str(path)], capture_output=True, text=True).stdout.strip()
     try:
-        a, b = out.split("/")
-        return float(a) / float(b)
-    except (ValueError, ZeroDivisionError):
-        return FPS
+        return datetime.fromisoformat(out.splitlines()[0].replace("Z", "+00:00")).timestamp()
+    except (ValueError, IndexError):
+        try:
+            return os.stat(path).st_mtime
+        except OSError:
+            return 0.0
 
 
 def resolve_plan(shots: list[dict], info: dict, name: str, cube: str | None = None) -> dict:
@@ -1241,6 +1285,7 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
               f"{'the beat and snare' if style['on_hits'] else 'the beat'}, crowd about every {style['crowd_every']} "
               f"shot(s), {'a' if style['flash'] else 'no'} roll call, {style.get('handoffs', 0)} hand-off(s), "
               f"{'angle runs' if style.get('angle_runs') else 'single shots'}, ends on the {style['end_on']}"
+              + (", in the order it was filmed" if style.get("story_order") else "")
               + (f"; favor {', '.join(style['favor'])}" if style["favor"] else ""))
 
     cube_path = None
@@ -1258,7 +1303,7 @@ def run(inputs, song: str, out: Path, length: float = 23.0, start: float | None 
             cube = cube_path if stills.is_log([stills.grab(v, d * q, 480) for q in (0.2, 0.5, 0.8)]) else None
         rows = stills.cached_scan(v, cube, 0.5, work / "scan", exposure)
         return {"name": Path(v).name, "video": v, "cube": cube, "rows": rows, "duration": stills.duration(v),
-                "windows": {}}
+                "shot_at": recorded_at(v), "windows": {}}
 
     print(f"Scoring {len(videos)} clip(s)")
     with ThreadPoolExecutor(workers) as ex:
